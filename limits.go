@@ -582,6 +582,15 @@ func handleManagement(req managementRequest) managementResponse {
 	if !cfg.LimitsTracking {
 		return jsonManagementResponse(http.StatusOK, report)
 	}
+	if authDir := currentAuthDir(); authDir != "" {
+		files, hasDefaultHome := agyEnabledAuthFiles(authDir)
+		switch {
+		case len(files) == 1 && !hasDefaultHome:
+			return handleAccountLimits(cfg, authDir, files[0], refresh)
+		case len(files) > 1 || (len(files) >= 1 && hasDefaultHome):
+			return jsonManagementResponse(http.StatusBadRequest, map[string]string{"error": "several agy accounts are configured; pass ?file=<auth file>"})
+		}
+	}
 	if refresh {
 		markAccountLimitsStale(cfg)
 	}
@@ -608,6 +617,38 @@ func handleManagement(req managementRequest) managementResponse {
 		}
 	}
 	return jsonManagementResponse(status, report)
+}
+
+// agyEnabledAuthFiles lists enabled agy auth files in authDir that specify a dedicated home
+// and reports whether any enabled agy auth file intentionally targets the process default HOME.
+func agyEnabledAuthFiles(authDir string) (homeFiles []string, hasDefaultHome bool) {
+	entries, _ := os.ReadDir(authDir)
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || strings.HasPrefix(name, ".") || !strings.HasSuffix(strings.ToLower(name), ".json") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(authDir, name))
+		if err != nil {
+			continue
+		}
+		var meta map[string]any
+		if json.Unmarshal(data, &meta) != nil {
+			continue
+		}
+		typ, _ := meta["type"].(string)
+		disabled, _ := meta["disabled"].(bool)
+		if !strings.EqualFold(typ, providerID) || disabled {
+			continue
+		}
+		home, _ := meta["home"].(string)
+		if strings.TrimSpace(home) != "" {
+			homeFiles = append(homeFiles, name)
+		} else {
+			hasDefaultHome = true
+		}
+	}
+	return homeFiles, hasDefaultHome
 }
 
 func firstQueryValue(query map[string][]string, key string) string {

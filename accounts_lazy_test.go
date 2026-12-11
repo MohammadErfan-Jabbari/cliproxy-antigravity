@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 )
@@ -95,5 +96,56 @@ func TestAccountLimitsRoute(t *testing.T) {
 		if resp := limitsRoute(url.Values{"file": {file}}); resp.StatusCode != want {
 			t.Errorf("file %q: status=%d, want %d; body=%s", file, resp.StatusCode, want, resp.Body)
 		}
+	}
+}
+
+func TestKeylessLimitsRouteIsolation(t *testing.T) {
+	authDir := t.TempDir()
+	setAuthDir(authDir)
+	t.Cleanup(func() { setAuthDir("") })
+
+	prev := fetchLimitsFunc
+	var got []string
+	fetchLimitsFunc = func(cfg pluginConfig) (agyLimits, error) {
+		got = append(got, cfg.AccountHome)
+		return fixtureLimits(t), nil
+	}
+	invalidateLimits()
+	t.Cleanup(func() {
+		fetchLimitsFunc = prev
+		invalidateLimits()
+	})
+
+	// 1 enabled agy account with dedicated home -> 200, probes that home.
+	home := t.TempDir()
+	signInAccount(t, home, "one@example.com")
+	writeLazyAuthFile(t, authDir, "antigravity-one@example.com.json", "one@example.com", home)
+	resp := handleManagement(managementRequest{Method: "GET", Path: "/v0/management/agy/limits"})
+	if resp.StatusCode != http.StatusOK || len(got) != 1 || got[0] == "" {
+		t.Fatalf("single account: status=%d probed=%q body=%s", resp.StatusCode, got, resp.Body)
+	}
+
+	// 2 enabled agy accounts -> 400, requires explicit ?file=.
+	home2 := t.TempDir()
+	signInAccount(t, home2, "two@example.com")
+	writeLazyAuthFile(t, authDir, "antigravity-two@example.com.json", "two@example.com", home2)
+	got = nil
+	resp = handleManagement(managementRequest{Method: "GET", Path: "/v0/management/agy/limits"})
+	if resp.StatusCode != http.StatusBadRequest || len(got) != 0 {
+		t.Fatalf("multiple accounts: status=%d probed=%q body=%s", resp.StatusCode, got, resp.Body)
+	}
+}
+
+func TestApplyAccountEnvDisablesAutoUpdate(t *testing.T) {
+	cmd := exec.Command("true")
+	applyAccountEnv(cmd, pluginConfig{AccountHome: t.TempDir()})
+	found := false
+	for _, kv := range cmd.Env {
+		if kv == "AGY_CLI_DISABLE_AUTO_UPDATE=true" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("AGY_CLI_DISABLE_AUTO_UPDATE=true missing from child env")
 	}
 }

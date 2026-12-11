@@ -149,7 +149,7 @@ func applyAccountEnv(cmd *exec.Cmd, cfg pluginConfig) {
 		return
 	}
 	// Later duplicates win, so these override the inherited values.
-	env := os.Environ()
+	env := append(os.Environ(), "AGY_CLI_DISABLE_AUTO_UPDATE=true")
 	if cfg.ModelAPIMaxRetriesSet {
 		env = append(env, "AGY_CLI_MODEL_API_MAX_RETRIES="+strconv.Itoa(cfg.ModelAPIMaxRetries))
 	}
