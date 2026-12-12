@@ -161,6 +161,9 @@ func TestWriteSearchHookKeepsOrderModeAndSymlinkTarget(t *testing.T) {
 	if err := os.WriteFile(shared, []byte(existing), 0o640); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Chmod(shared, 0o640); err != nil {
+		t.Fatal(err)
+	}
 	path := searchHooksPath(home)
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)

@@ -116,23 +116,39 @@ func TestKeylessLimitsRouteIsolation(t *testing.T) {
 		invalidateLimits()
 	})
 
+	// 0 enabled agy accounts in authDir -> 404, must never probe process HOME.
+	resp := handleManagement(managementRequest{Method: "GET", Path: "/v0/management/agy/limits"})
+	if resp.StatusCode != http.StatusNotFound || len(got) != 0 {
+		t.Fatalf("zero accounts: status=%d probed=%q body=%s", resp.StatusCode, got, resp.Body)
+	}
+
 	// 1 enabled agy account with dedicated home -> 200, probes that home.
 	home := t.TempDir()
 	signInAccount(t, home, "one@example.com")
 	writeLazyAuthFile(t, authDir, "antigravity-one@example.com.json", "one@example.com", home)
-	resp := handleManagement(managementRequest{Method: "GET", Path: "/v0/management/agy/limits"})
-	if resp.StatusCode != http.StatusOK || len(got) != 1 || got[0] == "" {
+	resp = handleManagement(managementRequest{Method: "GET", Path: "/v0/management/agy/limits"})
+	if resp.StatusCode != http.StatusOK || len(got) != 1 || got[0] != home {
 		t.Fatalf("single account: status=%d probed=%q body=%s", resp.StatusCode, got, resp.Body)
 	}
 
-	// 2 enabled agy accounts -> 400, requires explicit ?file=.
+	// 2 enabled agy accounts -> 200 map keyed by auth file, never probes process HOME.
 	home2 := t.TempDir()
 	signInAccount(t, home2, "two@example.com")
 	writeLazyAuthFile(t, authDir, "antigravity-two@example.com.json", "two@example.com", home2)
 	got = nil
 	resp = handleManagement(managementRequest{Method: "GET", Path: "/v0/management/agy/limits"})
-	if resp.StatusCode != http.StatusBadRequest || len(got) != 0 {
+	if resp.StatusCode != http.StatusOK || len(got) != 1 || got[0] != home2 {
 		t.Fatalf("multiple accounts: status=%d probed=%q body=%s", resp.StatusCode, got, resp.Body)
+	}
+	var multi struct {
+		Provider string                  `json:"provider"`
+		Accounts map[string]limitsReport `json:"accounts"`
+	}
+	if err := json.Unmarshal(resp.Body, &multi); err != nil {
+		t.Fatalf("decode multi-account response: %v", err)
+	}
+	if len(multi.Accounts) != 2 || len(multi.Accounts["antigravity-one@example.com.json"].Groups) != 2 || len(multi.Accounts["antigravity-two@example.com.json"].Groups) != 2 {
+		t.Fatalf("unexpected multi-account response: %+v", multi)
 	}
 }
 

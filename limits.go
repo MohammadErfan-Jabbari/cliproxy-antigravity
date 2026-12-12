@@ -583,12 +583,16 @@ func handleManagement(req managementRequest) managementResponse {
 		return jsonManagementResponse(http.StatusOK, report)
 	}
 	if authDir := currentAuthDir(); authDir != "" {
-		files, hasDefaultHome := agyEnabledAuthFiles(authDir)
-		switch {
-		case len(files) == 1 && !hasDefaultHome:
-			return handleAccountLimits(cfg, authDir, files[0], refresh)
-		case len(files) > 1 || (len(files) >= 1 && hasDefaultHome):
-			return jsonManagementResponse(http.StatusBadRequest, map[string]string{"error": "several agy accounts are configured; pass ?file=<auth file>"})
+		if info, err := os.Stat(authDir); err == nil && info.IsDir() {
+			files, hasDefaultHome := agyEnabledAuthFiles(authDir)
+			switch {
+			case len(files) == 0 && !hasDefaultHome:
+				return jsonManagementResponse(http.StatusNotFound, map[string]string{"error": "no agy account configured"})
+			case len(files) == 1 && !hasDefaultHome:
+				return handleAccountLimits(cfg, authDir, files[0], refresh)
+			case len(files) > 1 || (len(files) >= 1 && hasDefaultHome):
+				return handleMultiAccountLimits(cfg, authDir, files, hasDefaultHome, refresh)
+			}
 		}
 	}
 	if refresh {
@@ -617,6 +621,45 @@ func handleManagement(req managementRequest) managementResponse {
 		}
 	}
 	return jsonManagementResponse(status, report)
+}
+
+// handleMultiAccountLimits queries every configured agy auth file without
+// touching the server process HOME unless an auth file explicitly uses it.
+func handleMultiAccountLimits(cfg pluginConfig, authDir string, files []string, hasDefaultHome, refresh bool) managementResponse {
+	accounts := make(map[string]limitsReport, len(files)+1)
+	for _, file := range files {
+		resp := handleAccountLimits(cfg, authDir, file, refresh)
+		var report limitsReport
+		if json.Unmarshal(resp.Body, &report) != nil {
+			report = limitsReport{Provider: providerID, Tracking: cfg.LimitsTracking, Groups: []agyLimitGroup{}, Error: strings.TrimSpace(string(resp.Body))}
+		}
+		accounts[file] = report
+	}
+	if hasDefaultHome {
+		if refresh {
+			markAccountLimitsStale(cfg)
+		}
+		report := limitsReport{Provider: providerID, Tracking: cfg.LimitsTracking, Groups: []agyLimitGroup{}}
+		limits, fetchedAt, err := currentLimits(cfg)
+		if limits != nil {
+			report.Description = limits.Description
+			report.Groups = limits.Groups
+		}
+		if !fetchedAt.IsZero() {
+			report.FetchedAt = fetchedAt.UTC().Format(time.RFC3339)
+		}
+		if err != nil {
+			report.Error = err.Error()
+		}
+		accounts["default"] = report
+	}
+	resp := jsonManagementResponse(http.StatusOK, map[string]any{
+		"provider": providerID,
+		"tracking": cfg.LimitsTracking,
+		"accounts": accounts,
+	})
+	resp.Headers.Set("Cache-Control", "no-store")
+	return resp
 }
 
 // agyEnabledAuthFiles lists enabled agy auth files in authDir that specify a dedicated home
