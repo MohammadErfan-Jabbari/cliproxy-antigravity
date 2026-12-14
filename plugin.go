@@ -62,6 +62,10 @@ const (
 	errorCodeRequestScoped = "request_scoped"
 	// errorCodeModelNotFound cools only the requested model as unsupported.
 	errorCodeModelNotFound = "model_not_found"
+	// errorCodeTransientTransport marks a non-credential failure that skips cooldown and stays eligible for retries.
+	errorCodeTransientTransport = "transient_transport"
+	// errorCodeStreamTruncated marks an accepted stream that ended without a terminal frame: no cooldown, no replay.
+	errorCodeStreamTruncated = "stream_truncated"
 )
 
 type envelopeError struct {
@@ -79,6 +83,12 @@ type pluginError struct {
 	HTTPStatus        int
 	Retryable         bool
 	RetryAfterSeconds int
+	emptyResponse     bool
+}
+
+func isEmptyResponseError(err error) bool {
+	var pe *pluginError
+	return errors.As(err, &pe) && pe.emptyResponse
 }
 
 func (e *pluginError) Error() string { return e.Message }

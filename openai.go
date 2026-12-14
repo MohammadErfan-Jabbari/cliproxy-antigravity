@@ -765,7 +765,7 @@ func decodeToolReply(response string, tools []json.RawMessage) ([]openAIToolCall
 			body = strings.TrimSpace(body)
 			if rest, invoke := strings.CutPrefix(body, "<invoke"); invoke &&
 				(rest == "" || strings.HasPrefix(rest, ">") || strings.TrimLeftFunc(rest, unicode.IsSpace) != rest) {
-				return nil, false, pError("invalid_tool_call", "The model returned an invalid client tool call. No tool call was sent. Try the request again.", http.StatusBadGateway)
+				return nil, false, pRetryableError(errorCodeTransientTransport, "The model returned an invalid client tool call. No tool call was sent. Try the request again.", http.StatusBadGateway)
 			}
 			break
 		}
@@ -953,19 +953,23 @@ func parameterSchemaKinds(raw json.RawMessage) parameterKinds {
 // clients retry the identical request in a loop. Retryable: a fresh attempt, or
 // a fallback model, can still answer.
 func emptyResponseError() error {
-	return pRetryableError(
-		"empty_assistant_response",
-		"agy returned no assistant text: it likely executed its own tools instead of answering. Retry the request or switch models.",
-		http.StatusBadGateway,
-	)
+	return &pluginError{
+		Code:          errorCodeTransientTransport,
+		Message:       "agy returned no assistant text: it likely executed its own tools instead of answering. Retry the request or switch models.",
+		HTTPStatus:    http.StatusBadGateway,
+		Retryable:     true,
+		emptyResponse: true,
+	}
 }
 
 func emptyResponseErrorForStaged(stagedBytes int) error {
-	return pRetryableError(
-		"empty_assistant_response",
-		fmt.Sprintf("agy returned no assistant text after staging a %d-byte prompt: agy may have blocked reading the staged temp file (requires agy >= 1.5.14 auto mode or dangerously_skip_permissions: true without sandbox blocking temp reads); you can also set max_prompt_action: error or max_prompt_bytes: 0", stagedBytes),
-		http.StatusBadGateway,
-	)
+	return &pluginError{
+		Code:          errorCodeTransientTransport,
+		Message:       fmt.Sprintf("agy returned no assistant text after staging a %d-byte prompt: agy may have blocked reading the staged temp file (requires agy >= 1.5.14 auto mode or dangerously_skip_permissions: true without sandbox blocking temp reads); you can also set max_prompt_action: error or max_prompt_bytes: 0", stagedBytes),
+		HTTPStatus:    http.StatusBadGateway,
+		Retryable:     true,
+		emptyResponse: true,
+	}
 }
 
 // promptTooLargeError marks a request that exceeded max_prompt_bytes when
