@@ -106,8 +106,8 @@ func TestMakeGeminiResponseFunctionCall(t *testing.T) {
 func TestMakeGeminiResponseRejectsEmptyReply(t *testing.T) {
 	_, err := makeGeminiResponse("agy/m", nil, agyResult{Response: "  "}, nil)
 	var pe *pluginError
-	if !errors.As(err, &pe) || pe.Code != "empty_assistant_response" {
-		t.Fatalf("an empty reply must fail like the chat-completions path, got %v", err)
+	if !errors.As(err, &pe) || pe.Code != "transient_transport" || pe.HTTPStatus != 502 || !pe.Retryable {
+		t.Fatalf("an empty reply must fail with retryable 502 transient_transport, got %#v", err)
 	}
 }
 
