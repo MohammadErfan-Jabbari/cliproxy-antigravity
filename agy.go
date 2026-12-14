@@ -1679,8 +1679,7 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 		result.ConversationID = ""
 		payload, err := outputFor(req).completion(req, result, search.groundingMetadata())
 		if err != nil {
-			var pe *pluginError
-			if stagedBytes > 0 && errors.As(err, &pe) && pe.Code == "empty_assistant_response" {
+			if stagedBytes > 0 && isEmptyResponseError(err) {
 				return executorResponse{}, emptyResponseErrorForStaged(stagedBytes)
 			}
 			return executorResponse{}, err
@@ -1724,8 +1723,7 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 
 	payload, err := outputFor(req).completion(req, result, search.groundingMetadata())
 	if err != nil {
-		var pe *pluginError
-		if run.stagedBytes > 0 && errors.As(err, &pe) && pe.Code == "empty_assistant_response" {
+		if run.stagedBytes > 0 && isEmptyResponseError(err) {
 			return executorResponse{}, emptyResponseErrorForStaged(run.stagedBytes)
 		}
 		return executorResponse{}, err
@@ -1928,7 +1926,7 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 		if waitErr != nil {
 			out.closeError(classifyAgyErrorForAccount(cfg, waitErr, stderr.String()))
 		} else {
-			out.closeError(pError("invalid_upstream_response", "agy stream ended without a result event", http.StatusBadGateway))
+			out.closeError(pError(errorCodeStreamTruncated, "agy stream ended without a result event", http.StatusBadGateway))
 		}
 		return
 	}

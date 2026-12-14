@@ -134,8 +134,8 @@ func TestMakeChatCompletionRejectsEmptyResponse(t *testing.T) {
 			t.Fatalf("empty response %q produced a completion instead of an error", response)
 		}
 		var coded *pluginError
-		if !errors.As(err, &coded) || coded.Code != "empty_assistant_response" {
-			t.Fatalf("error = %v, want empty_assistant_response", err)
+		if !errors.As(err, &coded) || coded.Code != "transient_transport" || !coded.Retryable {
+			t.Fatalf("error = %#v, want retryable transient_transport", err)
 		}
 		if coded.HTTPStatus != http.StatusBadGateway {
 			t.Fatalf("status = %d, want 502", coded.HTTPStatus)
@@ -554,8 +554,8 @@ func TestStagedEmptyResponseIncludesRemediationAndPromptHeaders(t *testing.T) {
 
 	_, err := executeNonStream(stagedRequest(t, 8000))
 	var pe *pluginError
-	if !errors.As(err, &pe) || pe.Code != "empty_assistant_response" {
-		t.Fatalf("expected empty_assistant_response, got %#v", err)
+	if !errors.As(err, &pe) || pe.Code != "transient_transport" || pe.HTTPStatus != http.StatusBadGateway || !pe.Retryable {
+		t.Fatalf("expected retryable 502 transient_transport, got %#v", err)
 	}
 	if !strings.Contains(pe.Message, "staging") || !strings.Contains(pe.Message, "max_prompt_bytes: 0") {
 		t.Fatalf("expected staged remediation in error message, got %q", pe.Message)
@@ -1096,8 +1096,9 @@ func TestMalformedToolCallNonStreaming(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			for _, response := range []string{malformedEditCall, strings.TrimSuffix(malformedEditCall, "</function_calls>"), `<function_calls><invoke name="edit"><parameter name="change">{"text":"</function_calls>private text`} {
 				payload, err := render(agyResult{Response: response}, tools)
-				if err == nil || asPluginError(err).Code != "invalid_tool_call" || strings.Contains(err.Error(), "line one") || len(payload) != 0 {
-					t.Fatalf("expected an error without raw arguments; got err=%v payload=%s", err, payload)
+				pe := asPluginError(err)
+				if err == nil || pe.Code != "transient_transport" || pe.HTTPStatus != http.StatusBadGateway || !pe.Retryable || strings.Contains(err.Error(), "line one") || len(payload) != 0 {
+					t.Fatalf("expected retryable 502 transient_transport without raw arguments; got err=%#v payload=%s", err, payload)
 				}
 			}
 			for _, response := range []string{"Example: " + malformedEditCall, "<function_calls> is the opening tag.", "<function_calls>\nExample markup\n</function_calls>"} {
@@ -1134,8 +1135,8 @@ func TestExecuteStreamReconcilesTerminalResponse(t *testing.T) {
 		{name: "final trims outer whitespace from complete held call", delta: "\n" + wrapper + "\r\n", final: wrapper, calls: 1},
 		{name: "final changes whitespace inside held parameter", delta: parameter + "note ", final: parameter + "note" + parameterEnd, content: parameter + "note" + parameterEnd},
 		{name: "final only call", final: wrapper, calls: 1},
-		{name: "malformed typed call", delta: prefix, final: malformedEditCall, errCode: "invalid_tool_call"},
-		{name: "malformed final differs from held call", delta: parameter + "different", final: malformedEditCall, errCode: "invalid_tool_call"},
+		{name: "malformed typed call", delta: prefix, final: malformedEditCall, errCode: "transient_transport"},
+		{name: "malformed final differs from held call", delta: parameter + "different", final: malformedEditCall, errCode: "transient_transport"},
 		{name: "final only prose", final: "A plain note.", content: "A plain note."},
 		{name: "blank final falls back to delta call", delta: wrapper, final: " \n", calls: 1},
 		{name: "blank final falls back to sent prose", delta: "A plain note.", final: " \n", content: "A plain note."},
@@ -1211,6 +1212,32 @@ func TestExecuteStreamReconcilesTerminalResponse(t *testing.T) {
 				t.Fatalf("closed=%v err=%v: got content=%q calls=%d finish=%q; want content=%q calls=%d finish=%q", closed, closeErr, content.String(), calls, finish, tt.content, tt.calls, wantFinish)
 			}
 		})
+	}
+}
+
+func TestExecuteStreamMissingResultEventUsesStreamTruncated(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub is a shell script")
+	}
+	bin := filepath.Join(t.TempDir(), "agy")
+	delta := `{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"partial answer"}}`
+	script := "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '" + delta + "'\n"
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	prevEmit, prevClose := chatStreamEmitChunk, chatStreamClose
+	t.Cleanup(func() { chatStreamEmitChunk, chatStreamClose = prevEmit, prevClose })
+	chatStreamEmitChunk = func(_ string, _ []byte) error { return nil }
+	var closeErr error
+	chatStreamClose = func(_ string, err error) { closeErr = err }
+	executeStream(rpcExecutorRequest{StreamID: "s-truncated", Model: "agy/default", Payload: []byte(`{"messages":[{"role":"user","content":"hi"}]}`)}, agyExecution{
+		cfg:    pluginConfig{BinaryPath: bin, PrintTimeout: "3s"},
+		opts:   agyOptions{OutputFormat: "stream-json"},
+		prompt: "hi",
+	})
+	pe := asPluginError(closeErr)
+	if closeErr == nil || pe.Code != "stream_truncated" || pe.HTTPStatus != http.StatusBadGateway {
+		t.Fatalf("missing result event error = %#v, want 502 stream_truncated", pe)
 	}
 }
 

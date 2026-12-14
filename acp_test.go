@@ -59,7 +59,14 @@ while IFS= read -r line; do
         printf '{"jsonrpc":"2.0","id":%s,"error":%s}\n' "$id" "$ACP_TEST_TOS_ERROR"
         continue
       fi
+      if [ -n "$ACP_TEST_STOP_REASON" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"%s"}}\n' "$id" "$ACP_TEST_STOP_REASON"
+        continue
+      fi
       if [ -n "$ACP_TEST_REPLY_JSON" ]; then
+        if [ "$ACP_TEST_THOUGHT_BEFORE_REPLY" = "1" ]; then
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Thinking before tool call"}}}}\n' "$sid"
+        fi
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":%s}}}}\n' "$sid" "$ACP_TEST_REPLY_JSON"
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
         continue
@@ -75,6 +82,10 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":4,"cachedReadTokens":5,"thoughtTokens":1}}}\n' "$id"
       ;;
     session/close)
+      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      if [ -n "$ACP_CLOSE_LOG" ]; then
+        printf '%s\n' "$sid" >> "$ACP_CLOSE_LOG"
+      fi
       printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
       ;;
   esac
@@ -187,6 +198,27 @@ func TestExecuteStreamACPStreamsThoughtsAsReasoningContent(t *testing.T) {
 	}
 }
 
+func waitForClosedSessions(t *testing.T, path string, want int) []string {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		raw, err := os.ReadFile(path)
+		if err == nil {
+			if got := strings.Fields(string(raw)); len(got) >= want {
+				return got
+			}
+		}
+		if time.Now().After(deadline) {
+			var got []string
+			if raw, err := os.ReadFile(path); err == nil {
+				got = strings.Fields(string(raw))
+			}
+			t.Fatalf("closed %d dirty ACP sessions (%v), want at least %d", len(got), got, want)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func TestMalformedToolCallACP(t *testing.T) {
 	useTempModelCache(t)
 	reply, err := json.Marshal(malformedEditCall)
@@ -194,6 +226,8 @@ func TestMalformedToolCallACP(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("ACP_TEST_REPLY_JSON", string(reply))
+	closeLog := filepath.Join(t.TempDir(), "closes.log")
+	t.Setenv("ACP_CLOSE_LOG", closeLog)
 	cfg, _, _, _ := setupFakeACP(t)
 	cfg.AccountHome = t.TempDir()
 	signInAccount(t, cfg.AccountHome, "acp@example.com")
@@ -202,18 +236,79 @@ func TestMalformedToolCallACP(t *testing.T) {
 		Payload:  []byte(`{"messages":[{"role":"user","content":"edit this"}],"tools":[` + typedEditTool + `]}`),
 	}
 	opts := agyOptions{HasTools: true}
-	if _, _, err := executeNonStreamACP(req, cfg, opts); err == nil || asPluginError(err).Code != "invalid_tool_call" {
-		t.Fatalf("non-stream error = %v, want invalid_tool_call", err)
+	if _, _, err := executeNonStreamACP(req, cfg, opts); err == nil {
+		t.Fatal("non-stream malformed tool call succeeded, want error")
+	} else if pe := asPluginError(err); pe.Code != "transient_transport" || pe.HTTPStatus != http.StatusBadGateway || !pe.Retryable || strings.Contains(pe.Message, "line one") {
+		t.Fatalf("non-stream error = %#v, want retryable 502 transient_transport without raw arguments", pe)
 	}
-	prevEmit, prevClose := chatStreamEmitChunk, chatStreamClose
-	t.Cleanup(func() { chatStreamEmitChunk, chatStreamClose = prevEmit, prevClose })
-	var stream strings.Builder
-	chatStreamEmitChunk = func(_ string, raw []byte) error { stream.Write(raw); return nil }
-	var closeErr error
-	chatStreamClose = func(_ string, err error) { closeErr = err }
-	executeStreamACP(req, cfg, opts)
-	if closeErr == nil || asPluginError(closeErr).Code != "invalid_tool_call" || stream.Len() != 0 {
-		t.Fatalf("expected only invalid_tool_call; got err=%v stream=%q", closeErr, stream.String())
+	waitForClosedSessions(t, closeLog, 1)
+
+	for _, tc := range []struct {
+		name           string
+		format         string
+		thoughtBefore  bool
+		wantStreamPart string
+	}{
+		{name: "OpenAI pre-output", format: "openai"},
+		{name: "Gemini pre-output", format: "gemini"},
+		{name: "OpenAI after thought", format: "openai", thoughtBefore: true, wantStreamPart: "Thinking before tool call"},
+		{name: "Gemini after thought", format: "gemini", thoughtBefore: true, wantStreamPart: `"thought":true`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			subCloseLog := filepath.Join(t.TempDir(), "closes.log")
+			t.Setenv("ACP_CLOSE_LOG", subCloseLog)
+			if tc.thoughtBefore {
+				t.Setenv("ACP_TEST_THOUGHT_BEFORE_REPLY", "1")
+			} else {
+				t.Setenv("ACP_TEST_THOUGHT_BEFORE_REPLY", "")
+			}
+			subCfg := cfg
+			subCfg.AccountHome = t.TempDir()
+			signInAccount(t, subCfg.AccountHome, "acp@example.com")
+			prevEmit, prevClose := chatStreamEmitChunk, chatStreamClose
+			t.Cleanup(func() { chatStreamEmitChunk, chatStreamClose = prevEmit, prevClose })
+			var stream strings.Builder
+			chatStreamEmitChunk = func(_ string, raw []byte) error { stream.Write(raw); return nil }
+			var closeErr error
+			chatStreamClose = func(_ string, err error) { closeErr = err }
+			streamReq := req
+			streamReq.Format = tc.format
+			executeStreamACP(streamReq, subCfg, opts)
+			if closeErr == nil {
+				t.Fatal("stream malformed tool call succeeded, want error")
+			}
+			pe := asPluginError(closeErr)
+			if pe.Code != "transient_transport" || pe.HTTPStatus != http.StatusBadGateway || !pe.Retryable || strings.Contains(pe.Message, "line one") {
+				t.Fatalf("stream error = %#v, want retryable 502 transient_transport without raw arguments", pe)
+			}
+			if tc.wantStreamPart == "" {
+				if stream.Len() != 0 {
+					t.Fatalf("expected no chunks before error; got %q", stream.String())
+				}
+			} else if !strings.Contains(stream.String(), tc.wantStreamPart) || strings.Contains(stream.String(), "line one") {
+				t.Fatalf("expected thought chunk %q without malformed tool args; got %q", tc.wantStreamPart, stream.String())
+			}
+			waitForClosedSessions(t, subCloseLog, 1)
+		})
+	}
+}
+
+func TestCancelledTurnACPUseNonCooldownCode(t *testing.T) {
+	useTempModelCache(t)
+	t.Setenv("ACP_TEST_STOP_REASON", "cancelled")
+	cfg, _, _, _ := setupFakeACP(t)
+	cfg.AccountHome = t.TempDir()
+	signInAccount(t, cfg.AccountHome, "acp@example.com")
+	req := rpcExecutorRequest{
+		Payload: []byte(`{"messages":[{"role":"user","content":"hi"}]}`),
+	}
+	_, _, err := executeNonStreamACP(req, cfg, agyOptions{})
+	if err == nil {
+		t.Fatal("cancelled turn succeeded, want error")
+	}
+	pe := asPluginError(err)
+	if pe.Code != "transient_transport" || pe.HTTPStatus != http.StatusBadGateway || !pe.Retryable {
+		t.Fatalf("cancelled turn error = %#v, want retryable 502 transient_transport", pe)
 	}
 }
 

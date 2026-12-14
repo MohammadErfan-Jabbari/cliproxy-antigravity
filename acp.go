@@ -1275,7 +1275,7 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 			}
 			_ = json.Unmarshal(out.raw, &res)
 			if res.StopReason == "cancelled" {
-				return agyResult{}, pRetryableError("agy_cancelled", "Antigravity turn was cancelled", http.StatusBadGateway), false
+				return agyResult{}, pRetryableError(errorCodeTransientTransport, "Antigravity turn was cancelled", http.StatusBadGateway), false
 			}
 			if res.StopReason == "refusal" {
 				return agyResult{}, pError("agy_refusal", "Antigravity refused the request", http.StatusBadRequest), false
