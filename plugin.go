@@ -16,7 +16,7 @@ const (
 )
 
 // pluginVersion can be overridden with -X main.pluginVersion at build time.
-var pluginVersion = "0.12.0"
+var pluginVersion = "0.15.0"
 
 const (
 	methodPluginRegister        = "plugin.register"
@@ -222,6 +222,17 @@ type rpcExecutorRequest struct {
 	Metadata        map[string]any
 	StreamID        string `json:"stream_id,omitempty"`
 	HostCallbackID  string `json:"host_callback_id,omitempty"`
+	webSearch       bool
+}
+
+func decodeExecutorRequest(raw []byte) (rpcExecutorRequest, error) {
+	var req rpcExecutorRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return req, pError("invalid_request", "could not decode executor request: "+err.Error(), http.StatusBadRequest)
+	}
+	var err error
+	req.webSearch, err = requestsWebSearch(req.OriginalRequest)
+	return req, err
 }
 
 // modelRouteRequest is the subset of pluginapi.ModelRouteRequest the router needs.
@@ -351,9 +362,9 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		return okEnvelope(identifierResponse{Identifier: providerID})
 
 	case methodExecutorExecute:
-		var req rpcExecutorRequest
-		if err := json.Unmarshal(request, &req); err != nil {
-			return nil, pError("invalid_request", "could not decode executor request: "+err.Error(), 400)
+		req, err := decodeExecutorRequest(request)
+		if err != nil {
+			return nil, err
 		}
 		resp, err := executeNonStream(req)
 		if err != nil {
@@ -362,9 +373,9 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		return okEnvelope(resp)
 
 	case methodExecutorExecuteStream:
-		var req rpcExecutorRequest
-		if err := json.Unmarshal(request, &req); err != nil {
-			return nil, pError("invalid_request", "could not decode streaming executor request: "+err.Error(), 400)
+		req, err := decodeExecutorRequest(request)
+		if err != nil {
+			return nil, err
 		}
 		if strings.TrimSpace(req.StreamID) == "" {
 			return nil, pError("stream_unavailable", "CLIProxyAPI did not provide a plugin stream ID", 500)
@@ -421,9 +432,9 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		return okEnvelope(executorStreamResponse{Headers: headers})
 
 	case methodExecutorCountTokens:
-		var req rpcExecutorRequest
-		if err := json.Unmarshal(request, &req); err != nil {
-			return nil, pError("invalid_request", "could not decode count-tokens request: "+err.Error(), 400)
+		req, err := decodeExecutorRequest(request)
+		if err != nil {
+			return nil, err
 		}
 		// Never stage, reject on max_prompt_bytes, or discover models for count_tokens:
 		// clients call this specifically to measure oversized conversations before compacting.
@@ -597,8 +608,10 @@ func pluginRegistration() registration {
 				{Name: "model_api_max_retries", Type: "integer", Description: "Overrides AGY_CLI_MODEL_API_MAX_RETRIES when set; otherwise inherits the process environment. Zero fails over to another account immediately when the upstream reports no capacity instead of retrying inside agy for minutes."},
 				{Name: "max_prompt_bytes", Type: "integer", Default: defaults.MaxPromptBytes, Description: "Apply max_prompt_action to requests larger than this many bytes, instead of letting agy truncate the prompt tail (default: 150000; 0 disables)."},
 				{Name: "max_prompt_action", Type: "enum", Default: defaults.MaxPromptAction, EnumValues: []string{promptActionStage, promptActionError, promptActionTrim}, Description: "Action when a built prompt exceeds max_prompt_bytes: stage (default, write to a private temp file that agy reads in full), error (reject with HTTP 413 request_scoped so the client can compact) or trim (mode: acp drops the oldest middle messages and marks the gap, staging when that cannot fit; otherwise stages). Ignored when max_prompt_bytes is 0."},
-				{Name: "stream_keepalive_interval", Type: "string", Default: defaults.StreamKeepaliveInterval, Description: "Emit no-op streaming keepalive deltas at this interval (default: 15s, minimum 15s, 0s disables) after agy initializes a turn, keeping proxies from dropping silent staged turns."},
+				{Name: "stream_keepalive_interval", Type: "string", Default: defaults.StreamKeepaliveInterval, Description: "Emit no-op streaming keepalive deltas at this interval (default: 15s, minimum 2s, 0s disables) after agy initializes a turn, keeping proxies from dropping silent staged turns."},
 				{Name: "mode", Type: "enum", Default: defaults.Mode, EnumValues: []string{modePrint, modeACP}, Description: "Execution mode: print (default, runs agy -p per request) or acp (keeps a resident agy acp server per account home with session reuse; conversation_id requests stay on print)."},
+				{Name: "acp_defer_stream_start", Type: "boolean", Default: defaults.ACPDeferStreamStart, Description: "Hold initial ACP thoughts (up to 64 KiB) and keepalives until answer text or a validated tool call so the host can retry early errors. May increase time to first byte and cause idle timeouts."},
+				{Name: "tool_call_repair_attempts", Type: "integer", Default: defaults.ToolCallRepairAttempts, Description: "Extra same-session ACP turns for malformed tool calls (0–5; 0 disables repair)."},
 				{Name: "acp_max_workers", Type: "integer", Default: defaults.ACPMaxWorkers, Description: "Cap resident agy acp workers. Idle workers are evicted least-recently-used first; busy workers are never killed and the cap is soft during bursts. 0 (default) keeps one resident per account."},
 				{Name: "conv_debug_file", Type: "string", Default: defaults.ConvDebugFile, Description: "Optional JSONL log path for ACP session reuse lookup/store troubleshooting (contains message excerpts)."},
 				{Name: "acp_session_idle_ttl", Type: "string", Default: "30m", Description: "mode: acp: how long an idle session of a request that declared tools stays open for reuse, as a duration (default: 30m, 10s to 168h)."},

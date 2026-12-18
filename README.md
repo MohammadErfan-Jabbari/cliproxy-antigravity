@@ -34,7 +34,7 @@ Google Antigravity
 **v0.1** features:
 
 - `mode: print` (default): one-shot `agy -p` execution with signed account-bound conversation resumption (`agy.v1.*`), cross-account replay/handoff, and `max_prompt_bytes` oversized prompt staging
-- `mode: acp` (opt-in): resident `agy acp` stdio server per account home with transcript-fingerprinted session reuse for prompt cache hits, plus audio/video/file attachment support (`input_audio`, `video_url`, `file`); `acp_max_workers` caps resident workers by evicting idle LRU ones, and an invalid-license cooldown retires that account's worker
+- `mode: acp` (opt-in): resident `agy acp` stdio server per account home with transcript-fingerprinted session reuse for prompt cache hits. `acp_max_workers` caps resident workers by evicting idle LRU ones, and an invalid-license cooldown retires that account's worker. Requests with a video attachment in the current turn are routed to `print` mode; a video from an earlier turn does not force it. Audio and file attachments use ACP resource links.
 - OpenAI Chat Completions-compatible text, vision, and multimodal requests
 - Non-streaming responses through `agy --output-format json` or `agy acp`
 - Streaming responses through `agy --output-format stream-json` or `agy acp` (`agent_message_chunk`, plus `agent_thought_chunk` reasoning summaries as `reasoning_content`; print mode has no thought text)
@@ -42,8 +42,9 @@ Google Antigravity
 - Multi-turn conversation resumption through `agy --conversation <id>`
 - Reasoning effort control via `agy --effort` (`low`, `medium`, `high`, `xhigh`, `max`)
 - Multimodal image support via automatic workspace staging
+- Audio, video, and file attachments (`input_audio`, `video_url`, `file`) staged for `agy` to read natively, with no external decoder or transcription dependency
 - Client-side OpenAI `tools[]` calling emulation (`tool_calls`)
-- Gemini Google Search requests (`googleSearch`) served by agy's own `search_web` tool, with `groundingMetadata`
+- Web search requests (Gemini `googleSearch`, OpenAI and Anthropic `web_search`) served by agy's own `search_web` tool, with `groundingMetadata` for Gemini clients
 - Built-in model name aliasing (`gemini-3.8-flash-high`, `gemini-3.8-flash-low`, etc.)
 - Antigravity usage-limit tracking (weekly and 5-hour quota per model group) via `agy usage --json`
 - Dynamic model discovery through `agy models`
@@ -125,6 +126,7 @@ plugins:
       workdir: "/absolute/path/to/your/project"
       mode: "print" # print (default) or acp
       acp_max_workers: 0 # 0 = one resident per account (no cap)
+      tool_call_repair_attempts: 2 # ACP only; 0 disables repair
       print_timeout: "30m"
       dangerously_skip_permissions: false
       sandbox: false
@@ -196,6 +198,24 @@ Clients can pass images using OpenAI-format `image_url` blocks (including base64
 
 The plugin decodes the image and stages it locally into `<workdir>/.cliproxy_cache/images/` for `agy` to inspect.
 
+### Audio, Video, and File Attachments
+
+Requests with a `video_url` or `input_video` block in the current turn use `print` mode; a video from an earlier turn does not. In ACP mode, `input_audio`, `file`, and `input_file` blocks use resource links. In print mode, the plugin references staged attachments with `@path` mentions. Both modes stage the files under `<workdir>/.cliproxy_media/` (or `.cliproxy_media/` in the system temp directory when `workdir` is empty) and let `agy` read them without an external decoder. Print mode stages audio, video, and files only from the current turn, including when it resumes after a tool call. When ACP replays a full conversation (for example after a session miss), it also stages earlier inline (base64 or data URL) audio, video, and files as resource links; earlier remote URLs leave a placeholder and are not fetched again. Print mode accepts inline image data URLs and remote HTTPS images, not client-supplied local paths. Earlier inline images can be replayed from the request; earlier image URLs leave a placeholder and are not fetched again. In print mode, if a current attachment cannot be staged, the text and any usable attachments still reach `agy`. Token counting does not fetch or stage attachments.
+
+In ACP, the prompt lists staged resource links on both initial and reused turns and instructs the model to read only those files. When a prompt exceeds `max_prompt_bytes` and is staged, the handoff names the request file and retains the same attachment list. Text-only requests do not receive this media permission. This is a prompt instruction, not a filesystem sandbox.
+
+```json
+{
+  "role": "user",
+  "content": [
+    {"type": "text", "text": "What does the video say?"},
+    {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA..."}}
+  ]
+}
+```
+
+`video_url` and `file.file_data` accept base64/data URLs, and `input_audio.data` accepts raw base64 or an audio data URL; `video_url.url` and `file.file_url` also accept remote HTTPS URLs. Audio, video, and file attachments are capped at 100 MB; print-mode images are capped at 20 MB. Unused staged files become eligible for removal after 24 hours, but expiry is checked only when another attachment is staged in the same directory, so files can remain until then. The plugin's prompts instruct `agy` to read only the listed attachments and, for oversized requests, the staged request file. The attachments are not fetched again when the request is staged. This is prompt guidance, not a filesystem allowlist or sandbox.
+
 ### Client-Side Tool Calling
 
 When client applications (like Cline, RooCode, or Cursor) provide OpenAI `tools[]`, the plugin activates structured tool-calling mode. If the model invokes a tool, the response returns standard OpenAI `tool_calls`:
@@ -223,9 +243,9 @@ The client application can execute the function and pass the result back with `r
 
 The model emits an internal `<function_calls>` block; the client API still uses JSON. Parameter names must be listed in the tool's `parameters.properties` and may appear only once per call. Duplicate or undeclared parameters, and values for a parameter whose schema rules out strings that aren't valid JSON of the right broad kind (object, array, or scalar, such as `oops` for an `integer`), cause a recognizable, leading tool attempt to fail with a retryable 502 (`transient_transport`, skipping credential cooldown) instead of emitting raw markup or running any of the calls. Ordinary prose and quoted examples outside a leading tool attempt remain text. This applies to any client using the bridge, in print and ACP modes. The plugin doesn't tell scalar types apart (`true` passes for an `integer`) or validate nested values; the client still validates arguments against its schema. Parameter tags are reserved: there is no way to escape a literal `</parameter>` inside a value, and text that looks like a second declared parameter can be interpreted as one. One leading and one trailing line break (LF or CRLF) are removed from each value; other whitespace is preserved in string values.
 
-### Google Search
+### Web search
 
-A Gemini request that declares Google Search (`googleSearch`, `google_search`, or the legacy `googleSearchRetrieval`) lets the model use agy's built-in `search_web` tool for that request. CLIProxyAPI drops Gemini built-in tools when it translates the request to chat-completions, so the plugin reads them from the original request. No configuration is needed.
+Gemini `googleSearch`, `google_search`, and `googleSearchRetrieval` enable agy's `search_web`. OpenAI `web_search` / `web_search_preview` and Anthropic `web_search_20250305` respect `tool_choice` (`"none"` or `{"type":"none"}`) and cite URLs in text. Active search tools with `max_uses`, `allowed_domains`, or `blocked_domains` (including under `filters`) return HTTP 400: agy cannot enforce them.
 
 Every other request keeps the default policy, which tells the model it has no network tools. Search requests still forbid filesystem, shell, editor, browser, and URL-fetching tools, and `search_web` needs no permission grant, so `dangerously_skip_permissions` stays off. In `mode: acp`, a turn with search never continues a session opened without it, and the other way round.
 
@@ -316,15 +336,17 @@ The prompt is piped directly to `agy`'s standard input rather than passed as a c
 | `sandbox` | `false` | Adds Antigravity's `--sandbox` flag. |
 | `reasoning_effort` | empty | Default reasoning effort passed to `--effort` (`low`, `medium`, `high`, `xhigh`, `max`). |
 | `limits_tracking` | `true` | Track Antigravity usage limits by running `agy usage --json` (no tokens consumed). |
-| `limits_refresh_interval` | `1m` | How long cached limits stay fresh (minimum `10s`). Limits are also refreshed after any quota error. |
-| `enforce_limits` | `false` | Reject requests with HTTP 429 (`agy_quota_exhausted`, retryable) when the model's quota group is known to be exhausted, without starting `agy`. Off by default because paid plans may continue on AI credits after a limit is reached. |
+| `limits_refresh_interval` | `1m` | How long cached limits stay fresh (minimum `10s`). A generation rate-limit error marks only that account for refresh on the next lookup. |
+| `enforce_limits` | `false` | Reject requests with HTTP 429 (`agy_quota_exhausted`, retryable) when the model's quota group is known to be exhausted, without starting generation. Off by default because paid plans may continue on AI credits after a limit is reached. |
 | `model_api_max_retries` | unset | Inherits `AGY_CLI_MODEL_API_MAX_RETRIES` unless explicitly configured. Setting `0` disables internal retries. |
 | `auto_disable_tos` | `false` | For a structured `TOS_VIOLATION` or `SERVICE_SUSPENDED` rejection, ask the host to disable matching `agy` auth for the explicit account `home`. Return `agy_tos_disabled` (retryable HTTP 503) only after confirming that at least one matching record exists and none remain enabled. Otherwise return the original `tos_violation` (HTTP 403). In streaming mode, the host can retry within the same request only before the first chunk, including a keepalive. Plain-text banners and eligibility rejections do not disable credentials. |
 | `auto_disable_invalid_license` | `false` | A recognized invalid-license banner returns `agy_license_unavailable` (retryable HTTP 503, 30-second cooldown) by default. Set to `true` to return a non-retryable HTTP 403 instead. Despite the setting name, neither result disables the credential, regardless of `auto_disable_tos`. |
 | `max_prompt_bytes` | `150000` | Threshold in bytes above which `max_prompt_action` triggers (`stage` or `error`, in both `print` and `acp` modes), instead of letting `agy` truncate the prompt tail (`0` disables). `agy` accepts roughly 190–198 KB of inline prompt on the tested version and drops the tail beyond it, which loses the newest user turn. In `stage` mode, requires the active agy permission mode to allow reading the staged path (auto mode does since 1.5.14; `ask` rules or older CLIs may block it), reports `agy_prompt_bytes` / `agy_prompt_staged_bytes` (metadata) and `X-AGY-Prompt-Bytes` / `X-AGY-Prompt-Staged` (headers), and validates a private staging root (`0700` owned by the current user on Unix; inside `%LOCALAPPDATA%` or the user profile on Windows — if `TEMP`/`TMP` points at a shared directory, staging refuses to run). `mode: acp` stages the full prompt, or only the new messages when it continues a reused session; it reports the staged size on non-streaming responses only, and it cancels a permission prompt for that read like any other unless `dangerously_skip_permissions` is set. |
 | `max_prompt_action` | `stage` | Action when a built prompt exceeds `max_prompt_bytes`: `stage` (default, write to a private temp file that `agy` reads in full), `error` (reject with non-retryable HTTP `413` `request_scoped` so the client compacts before retrying), or `trim`. With `trim`, a full `mode: acp` prompt drops the oldest messages after the system messages and the first user message until it fits, and marks the gap with a note; the newest messages stay complete and no file read round is needed. If the kept head and the newest message alone are still over the limit, or the request carries attachments, the full prompt is staged as with `stage`. Follow-ups on a reused session and `mode: print` also stage. Ignored when `max_prompt_bytes` is `0`. |
-| `stream_keepalive_interval` | `15s` | Optional duration (minimum `15s`; `0s` disables) to emit no-op streaming content deltas (`""`) while waiting on `agy` after turn initialization, preventing idle client or reverse-proxy timeouts on long staged turns. |
-| `mode` | `print` | Execution mode: `print` (default, spawns `agy -p` per request) or `acp` (keeps a resident `agy acp` process per enabled account home, reuses matching sessions by transcript fingerprint to hit Antigravity's prompt cache, and supports `input_audio`, `video_url`, and `file` attachments). Requests carrying a `conversation_id` stay on `print` mode. |
+| `acp_defer_stream_start` | `false` | In ACP streams, delay keepalives and buffer initial reasoning until the first answer text or a validated tool call. This lets CLIProxyAPI retry eligible errors (e.g. quota, capacity or malformed tool calls) before any payload is sent. Above 64 KiB of reasoning, normal streaming resumes. No plugin-side retries are added. Host retry limits and account availability still apply. Allow enough client/proxy idle time for a silent first turn and retries. |
+| `stream_keepalive_interval` | `15s` | Shorter intervals can surface failed writes sooner but commit the stream earlier. ACP waits up to 3s after sending cancel. Only confirmed cancellations without answer text or staged prompts and with prior assistant history qualify for exact retry reuse. Optional duration (minimum `2s`; `0s` disables) to emit no-op streaming content deltas (`""`) while waiting on `agy` after turn initialization, preventing idle client or reverse-proxy timeouts on long staged turns. |
+| `mode` | `print` | Execution mode: `print` (default, spawns `agy -p` per request) or `acp` (keeps a resident `agy acp` process per enabled account home and reuses matching sessions by transcript fingerprint to hit Antigravity's prompt cache). Requests with a `conversation_id` or a video attachment in the current turn use `print` mode. Audio and document attachments can stay on ACP as resource links. |
+| `tool_call_repair_attempts` | `2` | Extra same-session ACP turns for rejected tool calls before any answer text or calls have been sent (0–5). Uses the original timeout. Only a parsed tool call can replace the rejected reply. Additional turns can incur token charges. |
 | `acp_max_workers` | `0` | Cap resident `agy acp` workers. When a new account pushes the pool over the cap, idle workers are evicted least-recently-used first; busy workers are never killed, so the cap is soft during bursty fan-out. `0` keeps one resident per account (the historical behavior). |
 | `conv_debug_file` | empty | Optional JSONL log file path for troubleshooting ACP session lookup/store fingerprints (contains message excerpts; enable only during short debugging sessions). |
 | `acp_session_idle_ttl` | `30m` | `mode: acp`: how long an idle session of a request that declared `tools` stays open for reuse (`10s`–`168h`). Agent loops can sit for a long time on a slow command or at their prompt; once the session is gone, the next turn replays the whole history. Expiry is checked on lookup as well as when a session is stored. |
@@ -363,6 +385,10 @@ Antigravity groups models (for example *Gemini Models* and *Claude and GPT model
 - **CLIProxyAPI quota API** — the plugin implements the `quota_provider` capability (`quota.fetch`), so the host's `/v0/management/quota/*` and `/v0/management/plugins/cliproxy-antigravity/quota` endpoints work for any auth record whose provider is `agy` (they require an `auth_index`).
 
 If `agy usage` reports that the account must be verified, quota refresh returns the non-retryable `agy_validation_required` plugin error instead of stale quota. The message includes the Google verification link if `agy` supplies a valid one. This does not disable the account or change chat handling. How this error appears in the native panel is up to the CLIProxyAPI host and UI.
+
+With both `limits_tracking` and `enforce_limits` enabled, ACP and print requests (streaming or not) check quota before generation. The plugin matches the native model against the explicit `Models within this group:` list, ignoring known effort and thinking suffixes. A zero remaining fraction in an enabled bucket with a future reset blocks every listed model for that account. Unknown or ambiguous models and prefix-only matches are not blocked. A generic 429 or capacity error alone cannot establish group exhaustion.
+
+On a cold or stale cache, requests wait up to 750 ms for a shared usage probe. If the probe is slow or fails, the plugin uses the last known limits until their reset, or allows generation if it has no confirmed exhaustion. A slow probe continues in the background. A successful refresh replaces the previous limits, so recovery can take effect before reset.
 
 Quota errors from `agy` are returned as HTTP 429 with `retryable` set from Antigravity's own error report, so CLIProxyAPI can cool down and retry correctly. When `enforce_limits` rejects a request, the error also carries `retry_after_seconds` until the bucket resets, which CLIProxyAPI turns into a `Retry-After` header.
 

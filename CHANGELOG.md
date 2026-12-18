@@ -4,8 +4,36 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-15
+
+### Added
+
+- `tool_call_repair_attempts` (default `2`, `0` disables, maximum `5`): in ACP mode, when a client tool call fails to parse, AGY is asked to correct it in the same session before `invalid_tool_call` is returned. The correction prompt includes the parser's reason but not the rejected arguments, and only a tool call that parses can replace the failed reply. Correction turns share the original timeout and can add latency and token usage. The worker stays reserved until repair finishes. Print mode is unchanged (#88, by @chuducandev).
+- With `limits_tracking` and `enforce_limits` enabled, a cold or invalidated usage cache now waits up to 750 ms for the shared usage probe before generating. A model is rejected only when it belongs to exactly one quota group whose enabled bucket has zero remaining and a future reset. A slow probe keeps running in the background, and the request is checked against whatever is cached, so it proceeds when no exhaustion is confirmed. A snapshot that has only aged past `limits_refresh_interval` is used while it refreshes in the background. A rate limit now marks only the affected account for refresh (#93, by @ivanarifin).
+
 ### Fixed
 
+- ACP prompts that carry staged audio or document attachments now let the model read those files, on both new and reused sessions, and no others. Text-only turns on a new session keep the no-file-access instruction. A reused session keeps the earlier attachment instruction in its history, so later turns may still read those staged files. These instructions are not a filesystem sandbox (#95, by @XuanShine).
+- A standalone `⚠ NOT_FOUND (code 404): Requested entity was not found.` reply from AGY is now a retryable `agy_upstream_not_found` error (HTTP 502), not assistant text. Other 404 messages, and replies that continue past the banner, still stream as ordinary text (#92, by @chuducandev).
+- When a client disconnects, the plugin keeps the ACP prompt registered and waits up to 3 s for AGY to confirm `session/cancel`. A session that was confirmed cancelled is kept only for an exact retry of the same transcript. This requires that the session has earlier assistant history, produced no answer text and has no staged prompt. Edited requests start fresh. The new turn must match exactly, including whitespace, while earlier messages are compared ignoring whitespace so that echoed replies still match. The minimum `stream_keepalive_interval` is now `2s`; the default stays `15s` (#89, by @chuducandev).
+
+## [0.14.0] - 2026-12-13
+
+### Added
+
+- `acp_defer_stream_start` (default `false`): in ACP streams, keepalives and initial reasoning are held until the first answer text or a validated tool call, so CLIProxyAPI can still retry an eligible capacity, quota or malformed tool call error on another account before any payload is sent. Once buffered reasoning passes 64 KiB, normal streaming resumes. A silent first turn can run into client or proxy idle timeouts, so allow enough idle time (#87, by @ivanarifin).
+
+## [0.13.0] - 2026-12-12
+
+### Added
+
+- OpenAI and Anthropic web search tools enable agy's `search_web` unless disabled by `tool_choice`. Unsupported domain and usage limits return HTTP 400 (#83, by @maxdewald).
+- Print mode now forwards `input_audio`, `video_url`/`input_video` and `file`/`input_file` blocks: agy attaches them natively, and staged files stay held until agy exits. Only media from the current turn is staged, so old attachments are not downloaded again on later turns. An attachment that fails to stage becomes `[Attachment unavailable]` and does not fail the request. Image refs in print mode must be `data:image/` or `https://`. In `mode: acp`, video goes to print mode, while audio and documents stay on ACP as resource links. A full ACP replay re-attaches earlier inline (base64 or data URL) attachments. Earlier remote attachments are replaced by a "not reloaded" marker (#58, by @ivanarifin).
+
+### Fixed
+
+- Accounts signed in with `agy` 1.5.30 or later are recognized: the plugin reads the unified OAuth state file when present and falls back to the legacy one, labeling the account with its email (#85, by @ivanarifin).
+- A client tool call whose complete JSON object or array argument is missing its parameter end tag is recovered when the value matches the declared schema shape. Free text, truncated or mismatched JSON still fail closed with `invalid_tool_call` (#84, by @XuanShine).
 - With `auto_disable_tos` enabled, a structured ToS rejection can fail over within the same request after the plugin confirms no matching auth is still enabled. Streaming can fail over only before the first chunk, including keepalives. Invalid-license errors never disable auth, even with `auto_disable_invalid_license` enabled (#68).
 
 ## [0.12.0] - 2026-12-09

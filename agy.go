@@ -59,11 +59,13 @@ type agyStreamEvent struct {
 }
 
 type agyOptions struct {
+	holdForRepair   func(*acpClient) // Called before releasing the successful initial ACP turn.
 	NativeModel     string
 	OutputFormat    string
 	ConversationID  string
 	ReasoningEffort string
 	HasTools        bool
+	HasVideo        bool
 	WebSearch       bool
 }
 
@@ -1050,8 +1052,26 @@ func parseExecutionOptions(req rpcExecutorRequest, cfg pluginConfig) (agyOptions
 		ConversationID:  requestConversationID(chatReq.conversationFields, req.Headers, req.Metadata),
 		ReasoningEffort: effort,
 		HasTools:        len(chatReq.Tools) > 0,
-		WebSearch:       requestsGoogleSearch(req.OriginalRequest),
+		HasVideo:        requestHasVideo(chatReq),
+		WebSearch:       req.webSearch,
 	}, requestedModel
+}
+
+// requestHasVideo reports whether the current turn needs print mode for video.
+func requestHasVideo(req chatCompletionRequest) bool {
+	for _, msg := range req.Messages[currentTurnStart(req.Messages):] {
+		var blocks []map[string]any
+		if err := json.Unmarshal(msg.Content, &blocks); err != nil {
+			continue
+		}
+		for _, block := range blocks {
+			switch block["type"] {
+			case "video_url", "input_video":
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func normalizeEffort(s string) string {
@@ -1435,6 +1455,9 @@ func agyAccountNotEligibleError(msg string) error {
 	return pRetryableErrorAfter("agy_account_not_eligible", nonEmpty(msg, fallback), http.StatusForbidden, 30)
 }
 
+// Match only the complete CLI warning, not explanations mentioning a 404.
+const agyNotFoundBanner = "not_found (code 404): requested entity was not found."
+
 // agyErrorBanner reports whether the agent surfaced a terminal upstream error
 // as its assistant message (a leading ⚠ banner) instead of failing the turn.
 // The account-level checks are anchored to the known upstream banner wording so
@@ -1449,7 +1472,7 @@ func agyErrorBanner(msg string) bool {
 	quotaBanner := (strings.HasPrefix(body, "individual quota reached") &&
 		(strings.Contains(body, "upgrade your subscription") || strings.Contains(body, "resets in"))) ||
 		(strings.HasPrefix(body, agyWeeklyLimitPrefix) && strings.Contains(body, "exhausted"))
-	return agyCapacityBanner(body) || quotaBanner || agyAccountNotEligible(body) ||
+	return body == agyNotFoundBanner || agyCapacityBanner(body) || quotaBanner || agyAccountNotEligible(body) ||
 		agyTOSViolation(body) || agyLicenseUnavailable(body)
 }
 
@@ -1483,6 +1506,9 @@ func classifyAgyFailure(err error, structured agyStructuredError, hasStructured 
 	if errors.Is(err, context.DeadlineExceeded) {
 		return pRetryableError("agy_timeout", "Antigravity CLI did not finish before the command timeout", http.StatusGatewayTimeout)
 	}
+	if strings.HasPrefix(msg, "⚠") && agyWarningBody(msg) == agyNotFoundBanner {
+		return pRetryableError("agy_upstream_not_found", "Antigravity reported that the requested entity was not found.", http.StatusBadGateway)
+	}
 
 	if hasStructured {
 		switch {
@@ -1509,7 +1535,6 @@ func classifyAgyFailure(err error, structured agyStructuredError, hasStructured 
 			}
 			return pError("agy_upstream_unavailable", nonEmpty(msg, "Antigravity upstream unavailable"), http.StatusServiceUnavailable)
 		case structured.Status == "RESOURCE_EXHAUSTED" || structured.ErrorCode == http.StatusTooManyRequests:
-			markLimitsStale()
 			// Structured quota errors still carry the reset wording; attach it as
 			// the cooldown so the host rests this credential until the quota renews
 			// instead of retrying a dead account on every request.
@@ -1537,7 +1562,6 @@ func classifyAgyFailure(err error, structured agyStructuredError, hasStructured 
 	case !hasStructured && agyAccountNotEligible(msg):
 		return agyAccountNotEligibleError(msg)
 	case strings.Contains(lower, "quota"), strings.Contains(lower, "rate limit"), strings.Contains(lower, "too many requests"), strings.Contains(lower, "resource_exhausted"), strings.Contains(lower, "weekly limit"):
-		markLimitsStale()
 		// An exhausted individual quota can report days until reset; cool the
 		// credential until then so every request does not retry a dead account.
 		if reset := agyQuotaReset(msg); reset > 0 {
@@ -1623,30 +1647,51 @@ func prepareAgyExecutionWithOptions(req rpcExecutorRequest, discover, applyPromp
 			return agyExecution{}, err
 		}
 	}
-	prompt, err := buildChatPrompt(chatReq, nativeID, cfg.Workdir)
+	var prompt string
+	var mediaRefs []string
+	if applyPromptLimit {
+		prompt, mediaRefs, err = buildChatPromptTracked(chatReq, nativeID, cfg.Workdir)
+	} else {
+		prompt, err = buildChatPrompt(chatReq, nativeID, cfg.Workdir)
+	}
 	if err != nil {
+		releaseMediaRefs(mediaRefs)
 		return agyExecution{}, err
 	}
 	run := agyExecution{cfg: cfg, opts: opts, prompt: prompt, fullPrompt: prompt, promptBytes: len(prompt), session: session}
+	cleanup := make([]func(), 0, 2)
+	if len(mediaRefs) > 0 {
+		cleanup = append(cleanup, func() { releaseMediaRefs(mediaRefs) })
+	}
 	if applyPromptLimit && cfg.MaxPromptBytes > 0 && len(prompt) > cfg.MaxPromptBytes {
 		if cfg.MaxPromptAction == promptActionError {
 			log.Printf("cliproxy-antigravity: rejecting oversized prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
+			for _, fn := range cleanup {
+				fn()
+			}
 			return agyExecution{}, promptTooLargeErrorWithContext(len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools))
 		}
-		staged, buildErr := buildChatPromptFor(chatReq, nativeID, cfg.Workdir, true)
-		if buildErr != nil {
-			return agyExecution{}, buildErr
-		}
+		// Reuse the rendered message body and its held attachments instead of
+		// downloading or staging them again to change the preamble.
+		staged := withStagedPreamble(prompt)
 		path, writeErr := writePromptFile(staged)
 		if writeErr != nil {
+			releaseMediaRefs(mediaRefs)
 			return agyExecution{}, pError("prompt_staging_failed", "failed to stage the oversized prompt: "+writeErr.Error(), http.StatusInternalServerError)
 		}
 		log.Printf("cliproxy-antigravity: staged oversized prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(staged), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
-		run.prompt = fileHandoffPromptFor(path, staged, len(chatReq.Tools) > 0)
+		run.prompt = fileHandoffPromptFor(path, staged, len(chatReq.Tools) > 0, mediaRefs...)
 		run.stagedBytes = len(staged)
-		run.cleanup = func() { removeStagedPrompt(path) }
+		cleanup = append(cleanup, func() { removeStagedPrompt(path) })
 	} else if applyPromptLimit && cfg.MaxPromptBytes == 0 && len(prompt) >= defaultMaxPromptBytes {
 		log.Printf("cliproxy-antigravity: warning: inline prompt is %d bytes (messages=%d, tools=%d, model=%s) with max_prompt_bytes=0; agy may truncate the tail", len(prompt), len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
+	}
+	if len(cleanup) > 0 {
+		run.cleanup = func() {
+			for i := len(cleanup) - 1; i >= 0; i-- {
+				cleanup[i]()
+			}
+		}
 	}
 	return run, nil
 }
