@@ -33,6 +33,7 @@ if [ "$1" != "acp" ]; then
 fi
 echo "$$" >> "$ACP_PID_LOG"
 session_n=0
+failed_reused_prompt=0
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   method=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
@@ -52,6 +53,15 @@ while IFS= read -r line; do
     session/prompt)
       printf '%s\n' "$line" >> "$ACP_PROMPT_LOG"
       sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      case "$line" in
+        *follow*) fail_reused_prompt=1 ;;
+        *) fail_reused_prompt=0 ;;
+      esac
+      if [ "$ACP_TEST_FAIL_REUSED_PROMPT" = "1" ] && [ "$fail_reused_prompt" = "1" ] && [ "$failed_reused_prompt" = "0" ]; then
+        failed_reused_prompt=1
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"session not found"}}\n' "$id"
+        continue
+      fi
       if [ -n "$ACP_CANCEL_REASON" ]; then
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"pending"}}}}\n' "$sid"
         IFS= read -r cancel || exit 1
@@ -74,6 +84,9 @@ while IFS= read -r line; do
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"planning"}}}}\n' "$sid"
         sleep 0.06
       fi
+      if [ -n "$ACP_EMPTY_EVENT" ]; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"%s","content":{"type":"text","text":"planning"}}}}\n' "$sid" "$ACP_EMPTY_EVENT"
+      fi
       if [ -n "$ACP_REPAIR_JSON" ] && [ -n "$first_reply_sent" ]; then
         ACP_TEST_REPLY_JSON=$ACP_REPAIR_JSON
       fi
@@ -83,7 +96,11 @@ while IFS= read -r line; do
           printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Thinking before tool call"}}}}\n' "$sid"
         fi
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":%s}}}}\n' "$sid" "$ACP_TEST_REPLY_JSON"
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+        if [ "$ACP_EMPTY_USAGE" = "1" ]; then
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":4}}}\n' "$id"
+        else
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+        fi
         continue
       fi
       if [ "$ACP_TEST_LICENSE_BANNER" = "1" ]; then

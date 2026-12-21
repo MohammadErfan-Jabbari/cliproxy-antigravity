@@ -16,7 +16,7 @@ const (
 )
 
 // pluginVersion can be overridden with -X main.pluginVersion at build time.
-var pluginVersion = "0.15.0"
+var pluginVersion = "0.17.0"
 
 const (
 	methodPluginRegister        = "plugin.register"
@@ -197,6 +197,7 @@ type modelInfo struct {
 	ID                         string   `json:"ID"`
 	Object                     string   `json:"Object"`
 	OwnedBy                    string   `json:"OwnedBy"`
+	Type                       string   `json:"Type,omitempty"`
 	DisplayName                string   `json:"DisplayName"`
 	Name                       string   `json:"Name"`
 	Description                string   `json:"Description"`
@@ -229,6 +230,9 @@ func decodeExecutorRequest(raw []byte) (rpcExecutorRequest, error) {
 	var req rpcExecutorRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return req, pError("invalid_request", "could not decode executor request: "+err.Error(), http.StatusBadRequest)
+	}
+	if isImageRequest(req) {
+		return req, nil
 	}
 	var err error
 	req.webSearch, err = requestsWebSearch(req.OriginalRequest)
@@ -366,6 +370,19 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		if isImageRequest(req) {
+			if !currentConfig().ImageGenerationEnabled {
+				return nil, imageGenerationDisabledError()
+			}
+			if isUnsupportedImageModelFormat(req) {
+				return nil, imageModelEndpointError()
+			}
+			resp, err := executeImage(req)
+			if err != nil {
+				return nil, err
+			}
+			return okEnvelope(resp)
+		}
 		resp, err := executeNonStream(req)
 		if err != nil {
 			return nil, err
@@ -376,6 +393,18 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		req, err := decodeExecutorRequest(request)
 		if err != nil {
 			return nil, err
+		}
+		if isImageRequest(req) {
+			if !currentConfig().ImageGenerationEnabled {
+				return nil, imageGenerationDisabledError()
+			}
+			if isUnsupportedImageModelFormat(req) {
+				return nil, imageModelEndpointError()
+			}
+			if err := validateImageStreamModel(req); err != nil {
+				return nil, err
+			}
+			return nil, pError(errorCodeRequestScoped, "streaming image generation is not supported", http.StatusBadRequest)
 		}
 		if strings.TrimSpace(req.StreamID) == "" {
 			return nil, pError("stream_unavailable", "CLIProxyAPI did not provide a plugin stream ID", 500)
@@ -435,6 +464,12 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		req, err := decodeExecutorRequest(request)
 		if err != nil {
 			return nil, err
+		}
+		if isImageRequest(req) {
+			if !currentConfig().ImageGenerationEnabled {
+				return nil, imageGenerationDisabledError()
+			}
+			return nil, imageModelEndpointError()
 		}
 		// Never stage, reject on max_prompt_bytes, or discover models for count_tokens:
 		// clients call this specifically to measure oversized conversations before compacting.
@@ -599,6 +634,7 @@ func pluginRegistration() registration {
 				{Name: "print_timeout", Type: "string", Default: defaults.PrintTimeout, Description: "Antigravity print timeout, using Go/CLI duration syntax (default: 30m)."},
 				{Name: "dangerously_skip_permissions", Type: "boolean", Default: defaults.DangerouslySkipPermissions, Description: "Pass --dangerously-skip-permissions to agy. Disabled by default."},
 				{Name: "sandbox", Type: "boolean", Default: defaults.Sandbox, Description: "Pass --sandbox to agy when supported by the installed CLI."},
+				{Name: "deny_native_tools", Type: "boolean", Default: defaults.DenyNativeTools, Description: "Print-routed runs only, ignored with dangerously_skip_permissions: pass agy a per-run permissions.deny list for its shell, file-write, MCP and URL-fetch tools so a stray native call returns a tool error instead of cancelling the turn. Replaces settings.json deny rules for the run (default: false)."},
 				{Name: "reasoning_effort", Type: "enum", Default: defaults.DefaultReasoningEffort, EnumValues: []string{"low", "medium", "high", "xhigh", "max"}, Description: "Default reasoning effort for agy sessions (low, medium, high, xhigh, max). Empty uses the per-model default."},
 				{Name: "limits_tracking", Type: "boolean", Default: defaults.LimitsTracking, Description: "Track Antigravity usage limits via agy /usage (default: true)."},
 				{Name: "limits_refresh_interval", Type: "string", Default: defaults.LimitsRefreshInterval, Description: "How long cached usage limits stay fresh, as a duration (default: 1m, minimum 10s)."},
@@ -610,15 +646,27 @@ func pluginRegistration() registration {
 				{Name: "max_prompt_action", Type: "enum", Default: defaults.MaxPromptAction, EnumValues: []string{promptActionStage, promptActionError, promptActionTrim}, Description: "Action when a built prompt exceeds max_prompt_bytes: stage (default, write to a private temp file that agy reads in full), error (reject with HTTP 413 request_scoped so the client can compact) or trim (mode: acp drops the oldest middle messages and marks the gap, staging when that cannot fit; otherwise stages). Ignored when max_prompt_bytes is 0."},
 				{Name: "stream_keepalive_interval", Type: "string", Default: defaults.StreamKeepaliveInterval, Description: "Emit no-op streaming keepalive deltas at this interval (default: 15s, minimum 2s, 0s disables) after agy initializes a turn, keeping proxies from dropping silent staged turns."},
 				{Name: "mode", Type: "enum", Default: defaults.Mode, EnumValues: []string{modePrint, modeACP}, Description: "Execution mode: print (default, runs agy -p per request) or acp (keeps a resident agy acp server per account home with session reuse; conversation_id requests stay on print)."},
+				{Name: "acp_stream_grace_period", Type: "string", Default: "0s", Description: "With deferred ACP streaming, release real reasoning after this delay from prompt start. Zero keeps full deferral. Early output ends transparent failover."},
 				{Name: "acp_defer_stream_start", Type: "boolean", Default: defaults.ACPDeferStreamStart, Description: "Hold initial ACP thoughts (up to 64 KiB) and keepalives until answer text or a validated tool call so the host can retry early errors. May increase time to first byte and cause idle timeouts."},
+				{Name: "empty_response_repair_attempts", Type: "integer", Default: defaults.EmptyResponseRepairAttempts, Description: "Extra same-session ACP turns for eligible empty replies (0–5; 0 disables recovery)."},
 				{Name: "tool_call_repair_attempts", Type: "integer", Default: defaults.ToolCallRepairAttempts, Description: "Extra same-session ACP turns for malformed tool calls (0–5; 0 disables repair)."},
 				{Name: "acp_max_workers", Type: "integer", Default: defaults.ACPMaxWorkers, Description: "Cap resident agy acp workers. Idle workers are evicted least-recently-used first; busy workers are never killed and the cap is soft during bursts. 0 (default) keeps one resident per account."},
 				{Name: "conv_debug_file", Type: "string", Default: defaults.ConvDebugFile, Description: "Optional JSONL log path for ACP session reuse lookup/store troubleshooting (contains message excerpts)."},
+				{Name: "acp_repair_jsx_spaces", Type: "boolean", Default: false, Description: "Try a local JSON escape correction for literal JSX spaces before model-assisted repair."},
+				{Name: "acp_reference_repeated_results", Type: "boolean", Default: false, Description: "Reference identical large text tool results in oversized hybrid ACP replays and within a single follow-up tool batch."},
+				{Name: "acp_small_prompt_timeout", Type: "string", Default: "0s", Description: "Optional shorter initial silence limit for fresh inline ACP text prompts up to 120000 bytes."},
+				{Name: "acp_first_response_timeout", Type: "string", Default: "0s", Description: "Maximum time without initial ACP text, reasoning or tool progress (0 disables)."},
+				{Name: "acp_inactivity_timeout", Type: "string", Default: "0s", Description: "Maximum gap after ACP text, reasoning or tool progress (0 disables)."},
+				{Name: "acp_hybrid_staging", Type: "boolean", Default: defaults.ACPHybridStaging, Description: "Stage only the remaining messages of oversized text-only ACP replays when a complete prefix fits."},
+				{Name: "acp_cache_metrics_file", Type: "string", Default: defaults.ACPCacheMetricsFile, Description: "Optional privacy-preserving JSONL metrics for ACP cache reuse/full replay and prompt/cached token usage; no request content or identifiers."},
 				{Name: "acp_session_idle_ttl", Type: "string", Default: "30m", Description: "mode: acp: how long an idle session of a request that declared tools stays open for reuse, as a duration (default: 30m, 10s to 168h)."},
 				{Name: "acp_oneshot_session_ttl", Type: "string", Default: "30m", Description: "mode: acp: how long an idle session of a tool-less turn stays open for reuse, as a duration (default: 30m, 10s to 168h)."},
 				{Name: "acp_session_cache_size", Type: "integer", Default: defaults.ACPSessionCacheSize, Description: "mode: acp: most sessions kept for reuse; the least recently used is closed first (default: 256, 16 to 10000)."},
 				{Name: "strip_client_metadata", Type: "boolean", Default: defaults.StripClientMetadata, Description: "Opt-in removal of standalone Anthropic transport header lines (x-anthropic-billing-header:, anthropic-version:, anthropic-beta:) from system and developer messages before they reach agy. User messages are never changed (default: false)."},
 				{Name: "accounts_dir", Type: "string", Default: defaults.AccountsDir, Description: "Directory with one agy home per account. Accounts added from the panel are created here (default ~/.agy-accounts), and every signed-in home in it gets its own CLIProxyAPI auth file. CLIProxyAPI rotates between the accounts."},
+				{Name: "image_generation_enabled", Type: "boolean", Default: defaults.ImageGenerationEnabled, Description: "Enable OpenAI-compatible image generation and editing via nano-banana (requires mode: acp; default: false)."},
+				{Name: "image_max_concurrency", Type: "integer", Default: defaults.ImageMaxConcurrency, Description: "Maximum concurrent image generation requests (default: 2, range 1-16; 0 uses default)."},
+				{Name: "image_coordinator_model", Type: "string", Default: defaults.ImageCoordinatorModel, Description: "Optional agy model used to invoke the built-in image-generator subagent; empty auto-selects a lightweight available model and falls back to the first available session model if none is present (pin this field to avoid falling back to a heavier model)."},
 			},
 		},
 		Capabilities: registrationCapability{
@@ -630,8 +678,8 @@ func pluginRegistration() registration {
 			ModelRouter:               false,
 			Executor:                  true,
 			ExecutorModelScope:        "oauth",
-			ExecutorInputFormats:      []string{"chat-completions"},
-			ExecutorOutputFormats:     []string{"chat-completions", "gemini"},
+			ExecutorInputFormats:      []string{"chat-completions", "openai-image"},
+			ExecutorOutputFormats:     []string{"chat-completions", "gemini", "openai-image"},
 			ManagementAPI:             true,
 			QuotaProvider:             true,
 			AuthProvider:              true,

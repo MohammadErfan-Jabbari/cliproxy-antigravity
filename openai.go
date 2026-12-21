@@ -186,10 +186,10 @@ func currentTurnStart(messages []chatMessage) int {
 // buildChatPromptWithAttachments renders the forwarded prompt and, when attachments
 // is non-nil (ACP mode), encodes image/audio/video/file blocks into *attachments.
 func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir string, staged bool, attachments *[]acpPromptBlock, mediaRefs *[]string) (string, error) {
-	return renderChatPrompt(req, convID, workdir, staged, attachments, mediaRefs, currentTurnStart(req.Messages))
+	return renderChatPrompt(req, convID, workdir, staged, attachments, mediaRefs, currentTurnStart(req.Messages), nil)
 }
 
-func renderChatPrompt(req chatCompletionRequest, convID, workdir string, staged bool, attachments *[]acpPromptBlock, mediaRefs *[]string, turnStart int) (string, error) {
+func renderChatPrompt(req chatCompletionRequest, convID, workdir string, staged bool, attachments *[]acpPromptBlock, mediaRefs *[]string, turnStart int, layout *replayLayout) (string, error) {
 	messages := req.Messages
 	if convID != "" {
 		// The native session already saw the last assistant message, even if
@@ -252,6 +252,10 @@ func renderChatPrompt(req chatCompletionRequest, convID, workdir string, staged 
 	}
 
 	for i, msg := range messages {
+		// Record real message boundaries rather than searching untrusted transcript text.
+		if layout != nil && i > 0 && canonRole(msg.Role) != "tool" {
+			layout.boundaries = append(layout.boundaries, b.Len())
+		}
 		role := strings.TrimSpace(strings.ToLower(msg.Role))
 		if role == "" {
 			role = "user"
@@ -275,6 +279,9 @@ func renderChatPrompt(req chatCompletionRequest, convID, workdir string, staged 
 		}
 		b.WriteString(" ---\n")
 		if content != "" {
+			if layout != nil && role == "tool" && len(content) >= 4096 && len(msg.Content) > 0 && msg.Content[0] == '"' {
+				layout.results = append(layout.results, resultSpan{b.Len(), len(content), i + 1})
+			}
 			b.WriteString(content)
 			if !strings.HasSuffix(content, "\n") {
 				b.WriteByte('\n')
@@ -318,7 +325,14 @@ func renderChatPrompt(req chatCompletionRequest, convID, workdir string, staged 
 		}
 	}
 
-	return prefix() + b.String(), nil
+	head := prefix()
+	if layout != nil {
+		layout.head = len(head)
+		for i := range layout.boundaries {
+			layout.boundaries[i] += len(head)
+		}
+	}
+	return head + b.String(), nil
 }
 
 // writeToolInstruction renders the client-side tool calling contract.
@@ -340,6 +354,7 @@ func writeToolInstruction(b *strings.Builder, tools []json.RawMessage) {
 	b.WriteString("For example, a string parameter can contain a literal newline, but a JSON object containing a string must encode that newline as \\n inside the JSON string.\n")
 	b.WriteString("Use only declared parameter names, once per call. Parameter tags are reserved; do not include them in values.\n")
 	b.WriteString("If no tool call is needed, provide your regular assistant response without a <function_calls> block.\n")
+	b.WriteString("Stop at </function_calls>. Never simulate tool results, subsequent user turns, or client messages.\n")
 	b.WriteString("Do not execute local commands for client tools; the client application will run them and return the result.\n\n")
 }
 
@@ -382,6 +397,23 @@ func ensurePrivateStagingDir() (string, error) {
 	return dir, nil
 }
 
+// sweepStaleStagingDirs removes staging directories older than an hour that are not active.
+func sweepStaleStagingDirs(base string) {
+	entries, readErr := os.ReadDir(base)
+	if readErr != nil {
+		return
+	}
+	for _, entry := range entries {
+		stale := filepath.Join(base, entry.Name())
+		if _, active := activeStagedDirs.Load(stale); active {
+			continue
+		}
+		if info, statErr := entry.Info(); statErr == nil && time.Since(info.ModTime()) > time.Hour {
+			_ = os.RemoveAll(stale)
+		}
+	}
+}
+
 // writePromptFile stages an oversized prompt in its own private directory and
 // returns the file path. The caller removes the directory when the turn ends.
 func writePromptFile(prompt string) (string, error) {
@@ -390,17 +422,7 @@ func writePromptFile(prompt string) (string, error) {
 		return "", err
 	}
 	// Sweep directories left behind by a crashed turn. A turn can outlast the hour (print_timeout), so its directory is skipped.
-	if entries, readErr := os.ReadDir(base); readErr == nil {
-		for _, entry := range entries {
-			stale := filepath.Join(base, entry.Name())
-			if _, active := activeStagedDirs.Load(stale); active {
-				continue
-			}
-			if info, statErr := entry.Info(); statErr == nil && time.Since(info.ModTime()) > time.Hour {
-				_ = os.RemoveAll(stale)
-			}
-		}
-	}
+	sweepStaleStagingDirs(base)
 	dir, err := os.MkdirTemp(base, "turn-")
 	if err != nil {
 		return "", err
@@ -850,12 +872,28 @@ func parseToolCallsWithReason(response string, tools []json.RawMessage, names []
 	for _, wrapper := range toolCallWrappers {
 		if rest, leading := strings.CutPrefix(text, wrapper.open); leading {
 			if body, complete := strings.CutSuffix(rest, wrapper.close); complete {
-				return parseInvokes(body, tools, names)
+				return parseInvokes(body, tools, names, nil)
 			}
 			return nil, "unclosed_wrapper"
 		}
 	}
 	return nil, ""
+}
+
+// A model can continue a valid call with a simulated bridge transcript. Match
+// only the start of the suffix, never markers in arguments or explanatory prose.
+var simulatedTurnHeader = regexp.MustCompile(`^--- message(?: [0-9]+)? role=(?:tool|user)(?:[ \t]+(?:name|tool_call_id)=[^\s]+)* ---`)
+
+func simulatedToolTurn(suffix string) bool {
+	suffix = strings.TrimSpace(suffix)
+	// Some models emit a localized speaker label before the request envelope.
+	if label, rest, ok := strings.Cut(suffix, "\n"); ok && (strings.TrimSpace(label) == "ユーザー" || strings.EqualFold(strings.TrimSpace(label), "user")) && strings.HasPrefix(strings.TrimSpace(rest), "<USER_REQUEST>") {
+		suffix = strings.TrimSpace(rest)
+	}
+	if rest, ok := strings.CutPrefix(suffix, "<USER_REQUEST>"); ok {
+		suffix = strings.TrimSpace(rest)
+	}
+	return simulatedTurnHeader.MatchString(suffix) || strings.HasPrefix(suffix, "[The client-side tools listed earlier in this conversation are still available.")
 }
 
 // decodeToolReply separates rejected tool attempts from ordinary text without
@@ -876,7 +914,10 @@ func decodeToolReplyReason(response string, tools []json.RawMessage, rejection *
 			// A closed example followed by prose still belongs in the text channel.
 			if end := strings.LastIndex(body, wrapper.close); end >= 0 && end+len(wrapper.close) < len(body) {
 				if _, example := parseToolCalls(text[:len(wrapper.open)+end+len(wrapper.close)], tools); example {
-					return nil, false, nil
+					if !simulatedToolTurn(body[end+len(wrapper.close):]) {
+						return nil, false, nil
+					}
+					reason = "simulated_tool_turn"
 				}
 			}
 			body = strings.TrimSpace(body)
@@ -908,7 +949,7 @@ func nextToolDelimiter(text, delimiter string, start int, cursor *int) int {
 	return *cursor
 }
 
-func parseInvokes(body string, tools []json.RawMessage, names []string) ([]openAIToolCall, string) {
+func parseInvokes(body string, tools []json.RawMessage, names []string, fixes *[]parameterFix) ([]openAIToolCall, string) {
 	propertiesByTool := map[string]map[string]json.RawMessage{}
 	for _, raw := range tools {
 		var tool struct {
@@ -976,6 +1017,13 @@ func parseInvokes(body string, tools []json.RawMessage, names []string) ([]openA
 				kind = parameterJSONKind(value[0])
 			}
 			valid := json.Valid([]byte(value))
+			if fixes != nil && !valid && !recovered && kinds == kind && (kind == parameterArray || kind == parameterObject) {
+				if fixed, ok := escapeJSXSpace(value); ok {
+					start := valueStart + strings.Index(text[valueStart:valueEnd], value)
+					*fixes = append(*fixes, parameterFix{start, start + len(value), fixed})
+					value, valid = fixed, true
+				}
+			}
 			// Infer a missing delimiter only for a complete JSON container
 			// matching a declared container shape. Do not repair free text,
 			// ambiguous schemas, or truncated JSON.
@@ -1110,14 +1158,14 @@ func parameterSchemaKinds(raw json.RawMessage) parameterKinds {
 }
 
 // emptyResponseError marks a turn where agy finished successfully without any
-// assistant text. The CLI usually spent that turn running its own built-in
-// tools, so the bridge has nothing to forward and an empty completion would make
-// clients retry the identical request in a loop. Retryable: a fresh attempt, or
+// assistant text or client tool call, often because it spent the turn running
+// its own built-in tools. An empty completion would make clients retry the
+// identical request in a loop. Retryable: a fresh attempt, or
 // a fallback model, can still answer.
 func emptyResponseError() error {
 	return &pluginError{
 		Code:          errorCodeTransientTransport,
-		Message:       "agy returned no assistant text: it likely executed its own tools instead of answering. Retry the request or switch models.",
+		Message:       "agy returned no assistant text or client tool call; it may have run its own tools instead of answering. Retry the request or switch models.",
 		HTTPStatus:    http.StatusBadGateway,
 		Retryable:     true,
 		emptyResponse: true,
@@ -1128,6 +1176,57 @@ func emptyResponseErrorForStaged(stagedBytes int) error {
 	return &pluginError{
 		Code:          errorCodeTransientTransport,
 		Message:       fmt.Sprintf("agy returned no assistant text after staging a %d-byte prompt: agy may have blocked reading the staged temp file (requires agy >= 1.5.14 auto mode or dangerously_skip_permissions: true without sandbox blocking temp reads); you can also set max_prompt_action: error or max_prompt_bytes: 0", stagedBytes),
+		HTTPStatus:    http.StatusBadGateway,
+		Retryable:     true,
+		emptyResponse: true,
+	}
+}
+
+// emptyPrintResponseError explains an empty print-mode turn. agy cancels the
+// turn on the first soft-denied native tool call, so whenever it reports one,
+// that tool is the cause and is named instead of guessing at the staged read.
+func emptyPrintResponseError(stagedBytes int, denied []agyDeniedAction, denyEnabled bool) error {
+	var names []string
+	readDenied, covered := false, false
+	for _, action := range denied {
+		name := strings.TrimSpace(action.DisplayName)
+		kind := strings.TrimSpace(action.Action)
+		if kind == "read_file" || strings.EqualFold(name, "read") {
+			readDenied = true
+		}
+		if coveredByNativeToolDeny(kind) {
+			covered = true
+		}
+		switch {
+		case name != "" && kind != "" && !strings.EqualFold(name, kind):
+			name += " (" + kind + ")"
+		case name == "":
+			name = kind
+		}
+		if name != "" {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		if stagedBytes > 0 {
+			return emptyResponseErrorForStaged(stagedBytes)
+		}
+		return emptyResponseError()
+	}
+	staged := ""
+	if stagedBytes > 0 {
+		staged = fmt.Sprintf(" after staging a %d-byte prompt", stagedBytes)
+	}
+	advice := "Retry the request or use mode: acp"
+	if covered && !denyEnabled {
+		advice = "Retry the request, use mode: acp, or set deny_native_tools: true so the model gets a tool error and can recover (it replaces the deny rules in agy's settings.json for each print run)"
+	}
+	if readDenied && stagedBytes > 0 {
+		advice += "; if the denied read was the staged prompt file, allow read_file for the staging directory (agy >= 1.5.14 auto mode allows it) or set max_prompt_action: error or max_prompt_bytes: 0"
+	}
+	return &pluginError{
+		Code:          errorCodeTransientTransport,
+		Message:       fmt.Sprintf("agy returned no assistant text%s: print mode soft-denied the native tool call %s and cancelled the turn. %s", staged, strings.Join(names, ", "), advice),
 		HTTPStatus:    http.StatusBadGateway,
 		Retryable:     true,
 		emptyResponse: true,

@@ -130,12 +130,19 @@ func newSSRFSafeHTTPClient() *http.Client {
 }
 
 func fetchRemoteAttachment(rawURL string, maxBytes int64) ([]byte, string, error) {
+	return fetchRemoteAttachmentContext(context.Background(), rawURL, maxBytes)
+}
+
+func fetchRemoteAttachmentContext(ctx context.Context, rawURL string, maxBytes int64) ([]byte, string, error) {
 	if _, err := validateRemoteURL(rawURL); err != nil {
 		return nil, "", err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), acpImageFetchTimeout)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, acpImageFetchTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, "", err
 	}
@@ -191,7 +198,11 @@ func acpImageBlock(ref string) (acpPromptBlock, error) {
 
 func buildACPBlocks(p *acpPlan) ([]acpPromptBlock, []string, error) {
 	var attachments []acpPromptBlock
-	prompt, err := buildChatPromptWithAttachments(p.chatReq, p.opts.ConversationID, p.cfg.Workdir, false, &attachments, nil)
+	var layout *replayLayout
+	if p.cfg.ACPHybridStaging && p.cfg.MaxPromptAction == promptActionStage && p.cfg.MaxPromptBytes > 0 && p.opts.ConversationID == "" && lastAssistantIndex(p.chatReq.Messages) >= 0 {
+		layout = new(replayLayout)
+	}
+	prompt, err := renderChatPrompt(p.chatReq, p.opts.ConversationID, p.cfg.Workdir, false, &attachments, nil, currentTurnStart(p.chatReq.Messages), layout)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -206,6 +217,16 @@ func buildACPBlocks(p *acpPlan) ([]acpPromptBlock, []string, error) {
 			prompt = trimmed
 		}
 		// When nothing can be dropped far enough, applyPromptLimit stages the untrimmed prompt below.
+	}
+	if layout != nil && len(attachments) == 0 && len(prompt) > p.cfg.MaxPromptBytes {
+		if p.cfg.ACPReferenceRepeatedResults {
+			prompt = layout.referenceDuplicates(prompt)
+		}
+		if len(prompt) > p.cfg.MaxPromptBytes {
+			if hybrid, ok := p.hybridHandoff(prompt, layout.boundaries); ok {
+				return []acpPromptBlock{{"type": "text", "text": hybrid}}, nil, nil
+			}
+		}
 	}
 	paths := mediaPathsFromBlocks(attachments)
 	if prompt, err = p.applyPromptLimit(prompt, len(p.chatReq.Messages), false, paths); err != nil {
@@ -253,7 +274,7 @@ func trimMiddleForACP(chatReq chatCompletionRequest, opts agyOptions, cfg plugin
 			trimmedTurnStart = head + 1 + max(0, turnStart-head-drop)
 		}
 		var none []acpPromptBlock
-		text, err := renderChatPrompt(trimmed, opts.ConversationID, cfg.Workdir, false, &none, nil, trimmedTurnStart)
+		text, err := renderChatPrompt(trimmed, opts.ConversationID, cfg.Workdir, false, &none, nil, trimmedTurnStart, nil)
 		return text, drop, err
 	}
 	// Binary search for the fewest dropped messages that fit.
@@ -323,6 +344,9 @@ func streamHeldForLeadingBanner(streamed string, emittedLen int) bool {
 // starter, ordinary warning-led output can stream immediately instead of being
 // held until the turn completes.
 func streamCouldBeErrorBanner(lower string) bool {
+	if agyIdleBanner(lower, true) {
+		return true
+	}
 	// NOT_FOUND is classified only as an exact standalone banner, so release
 	// the hold as soon as non-space text follows it.
 	if strings.HasPrefix(agyNotFoundBanner, lower) {
@@ -393,15 +417,41 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 		return err
 	}
 	var streamed strings.Builder
+	graceElapsed := false
+	releaseReasoning := func() error {
+		if !deferred || strings.TrimSpace(thoughts.String()) == "" || (streamed.Len() > 0 && streamHeldForLeadingBanner(streamed.String(), 0)) {
+			return nil
+		}
+		if err := flushThoughts(); err != nil {
+			return err
+		}
+		startKeepalive()
+		return nil
+	}
+	if deferred && cfg.ACPStreamGracePeriod > 0 {
+		opts.onStreamGrace = func() error { graceElapsed = true; return releaseReasoning() }
+	}
 	emittedLen := 0
 	isToolCallStream := false
 	toolDecisionPending := opts.HasTools
 	onUpdate := func(u acpUpdate) error {
+		if !deferred && cfg.ACPFirstResponseTimeout > 0 && !out.hasSent() {
+			if strings.TrimSpace(u.Text) == "" {
+				if u.Kind == "agent_message_chunk" {
+					streamed.WriteString(u.Text)
+				}
+				return nil
+			}
+			startKeepalive()
+		}
 		if u.Kind == "agent_thought_chunk" {
 			if deferred {
 				const maxDeferredThoughtBytes = 64 << 10
 				if len(u.Text) <= maxDeferredThoughtBytes-thoughts.Len() {
 					thoughts.WriteString(u.Text)
+					if graceElapsed {
+						return releaseReasoning()
+					}
 					return nil
 				}
 				if err := flushThoughts(); err != nil {
@@ -521,8 +571,13 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 		return
 	}
 
-	if streamed.Len() > emittedLen {
-		if err := out.emit(map[string]any{"content": streamed.String()[emittedLen:]}, nil, nil); err != nil {
+	// An empty turn can be replaced by a buffered same-session continuation.
+	answer := streamed.String()
+	if emittedLen == 0 && strings.TrimSpace(answer) == "" {
+		answer = result.Response
+	}
+	if len(answer) > emittedLen {
+		if err := out.emit(map[string]any{"content": answer[emittedLen:]}, nil, nil); err != nil {
 			out.closeError(err)
 			return
 		}

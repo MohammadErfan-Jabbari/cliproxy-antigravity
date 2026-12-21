@@ -1098,7 +1098,7 @@ func TestMalformedToolCallNonStreaming(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			for _, response := range []string{malformedEditCall, strings.TrimSuffix(malformedEditCall, "</function_calls>"), `<function_calls><invoke name="edit"><parameter name="change">{"text":"</function_calls>private text`} {
+			for _, response := range []string{echoCall + echoSuffix, malformedEditCall, strings.TrimSuffix(malformedEditCall, "</function_calls>"), `<function_calls><invoke name="edit"><parameter name="change">{"text":"</function_calls>private text`} {
 				payload, err := render(agyResult{Response: response}, tools)
 				pe := asPluginError(err)
 				if err == nil || pe.Code != "transient_transport" || pe.HTTPStatus != http.StatusBadGateway || !pe.Retryable || strings.Contains(err.Error(), "line one") || len(payload) != 0 {
@@ -1144,6 +1144,7 @@ func TestExecuteStreamReconcilesTerminalResponse(t *testing.T) {
 		{name: "final only prose", final: "A plain note.", content: "A plain note."},
 		{name: "blank final falls back to delta call", delta: wrapper, final: " \n", calls: 1},
 		{name: "blank final falls back to sent prose", delta: "A plain note.", final: " \n", content: "A plain note."},
+		{name: "held wrapper followed by simulated result", delta: wrapper, final: wrapper + echoSuffix, errCode: errorCodeTransientTransport},
 		{name: "held wrapper rejected by final suffix", delta: wrapper, final: rejected, content: rejected},
 		{name: "held prefix replaced by terminal text", delta: prefix, final: "A plain note.", content: "A plain note."},
 		{name: "sent prose extended by final suffix", delta: "A plain", final: "A plain note.", content: "A plain note."},
