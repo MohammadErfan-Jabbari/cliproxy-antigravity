@@ -159,18 +159,62 @@ func geminiFinishReason(openAIReason string) string {
 	}
 }
 
-// geminiUsageMetadata converts the usage object built by openAIUsage.
+func usageInt(v any) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	case float64:
+		return int(n), true
+	default:
+		return 0, false
+	}
+}
+
+// geminiUsageMetadata converts the usage object built by openAIUsage into
+// Gemini GenerateContentResponseUsageMetadata semantics:
+//   - promptTokenCount: total prompt tokens (including cached reads)
+//   - cachedContentTokenCount: cached read tokens only (excluding cache writes)
+//   - thoughtsTokenCount: reasoning tokens
+//   - candidatesTokenCount: visible candidate tokens (excluding thoughts)
+//   - totalTokenCount: promptTokenCount + candidatesTokenCount + thoughtsTokenCount
 func geminiUsageMetadata(usage map[string]any) map[string]any {
+	prompt, hasPrompt := usageInt(usage["prompt_tokens"])
+	completion, hasCompletion := usageInt(usage["completion_tokens"])
+	total, hasTotal := usageInt(usage["total_tokens"])
+	var thoughts int
+	if details, ok := usage["completion_tokens_details"].(map[string]any); ok {
+		if r, ok := usageInt(details["reasoning_tokens"]); ok && r > 0 {
+			thoughts = r
+		}
+	}
+	candidates := completion
+	if hasCompletion && thoughts > 0 {
+		// OpenAI completion_tokens includes reasoning_tokens, whereas Gemini
+		// candidatesTokenCount excludes thoughtsTokenCount.
+		if !(hasTotal && hasPrompt && total == prompt+completion+thoughts) {
+			candidates = max(0, completion-thoughts)
+		}
+	}
+	if !hasTotal || (hasPrompt && hasCompletion && total < prompt+candidates+thoughts) {
+		total = prompt + candidates + thoughts
+	}
 	meta := map[string]any{
 		"promptTokenCount":     usage["prompt_tokens"],
-		"candidatesTokenCount": usage["completion_tokens"],
-		"totalTokenCount":      usage["total_tokens"],
+		"candidatesTokenCount": candidates,
+		"totalTokenCount":      total,
 	}
-	if details, ok := usage["completion_tokens_details"].(map[string]any); ok {
-		meta["thoughtsTokenCount"] = details["reasoning_tokens"]
+	if !hasCompletion {
+		meta["candidatesTokenCount"] = usage["completion_tokens"]
+	}
+	if thoughts > 0 {
+		meta["thoughtsTokenCount"] = thoughts
 	}
 	if details, ok := usage["prompt_tokens_details"].(map[string]any); ok {
-		meta["cachedContentTokenCount"] = details["cached_tokens"]
+		if cached, ok := usageInt(details["cached_tokens"]); ok && cached > 0 {
+			meta["cachedContentTokenCount"] = cached
+		}
 	}
 	return meta
 }

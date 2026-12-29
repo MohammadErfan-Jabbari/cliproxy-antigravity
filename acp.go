@@ -1146,21 +1146,37 @@ type acpPromptBlock = map[string]any
 
 func acpUsageToAgy(raw json.RawMessage) agyUsage {
 	var u struct {
-		InputTokens      int `json:"inputTokens"`
-		OutputTokens     int `json:"outputTokens"`
-		CachedReadTokens int `json:"cachedReadTokens"`
-		ThoughtTokens    int `json:"thoughtTokens"`
-		TotalTokens      int `json:"totalTokens"`
+		InputTokens       int `json:"inputTokens"`
+		OutputTokens      int `json:"outputTokens"`
+		CachedReadTokens  int `json:"cachedReadTokens"`
+		CachedWriteTokens int `json:"cachedWriteTokens"`
+		ThoughtTokens     int `json:"thoughtTokens"`
+		TotalTokens       int `json:"totalTokens"`
 	}
 	_ = json.Unmarshal(raw, &u)
 	// ACP inputTokens excludes cache reads; OpenAI prompt_tokens counts them (cached_tokens is a subset).
 	input := u.InputTokens + u.CachedReadTokens
+	if u.CachedWriteTokens > 0 {
+		// Include cache writes in total prompt tokens unless totalTokens already reconciles without them.
+		alreadyIncluded := u.TotalTokens > 0 && (u.TotalTokens == input+u.OutputTokens || u.TotalTokens == input+u.OutputTokens+u.ThoughtTokens)
+		if !alreadyIncluded {
+			input += u.CachedWriteTokens
+		}
+	}
+	// agy ACP outputTokens already includes thoughtTokens (matching OpenAI completion_tokens).
+	// Normalize exclusive outputTokens when thoughtTokens exceeds it or totalTokens proves exclusion.
+	output := u.OutputTokens
+	if u.ThoughtTokens > 0 && (output < u.ThoughtTokens ||
+		(u.TotalTokens > 0 && (u.TotalTokens == input+output+u.ThoughtTokens || u.TotalTokens == u.InputTokens+output+u.ThoughtTokens))) {
+		output += u.ThoughtTokens
+	}
 	return agyUsage{
-		InputTokens:     input,
-		OutputTokens:    u.OutputTokens,
-		ThinkingTokens:  u.ThoughtTokens,
-		CacheReadTokens: u.CachedReadTokens,
-		TotalTokens:     input + u.OutputTokens,
+		InputTokens:      input,
+		OutputTokens:     output,
+		ThinkingTokens:   u.ThoughtTokens,
+		CacheReadTokens:  u.CachedReadTokens,
+		CacheWriteTokens: u.CachedWriteTokens,
+		TotalTokens:      input + output,
 	}
 }
 

@@ -14,6 +14,7 @@ func (u *agyUsage) addTurn(next agyUsage) {
 	u.OutputTokens += next.OutputTokens
 	u.ThinkingTokens += next.ThinkingTokens
 	u.CacheReadTokens += next.CacheReadTokens
+	u.CacheWriteTokens += next.CacheWriteTokens
 	u.TotalTokens += next.TotalTokens
 }
 
@@ -136,7 +137,7 @@ func repairJSXReply(response string, tools []json.RawMessage) (string, int) {
 		if !ok {
 			continue
 		}
-		body, ok = strings.CutSuffix(body, wrapper.close)
+		body, ok = unwrapToolCallBody(body, wrapper.close)
 		if !ok {
 			break
 		}

@@ -853,9 +853,96 @@ var toolCallWrappers = [...]struct{ open, close string }{
 }
 
 var (
-	invokePattern    = regexp.MustCompile(`^<invoke name="([^"<>]+)"(?: id="[^"<>]*")?\s*>`)
-	parameterPattern = regexp.MustCompile(`^<parameter name="([^"<>]+)">`)
+	invokePattern    = regexp.MustCompile(`^<invoke\s+(?:id=(?:"[^"<>]*"|'[^'<>]*')\s+)?name=(?:"([^"<>]+)"|'([^'<>]+)')(?:\s+id=(?:"[^"<>]*"|'[^'<>]*'))?\s*(/?)>`)
+	parameterPattern = regexp.MustCompile(`^<parameter\s+name=(?:"([^"<>]+)"|'([^'<>]+)')\s*>`)
 )
+
+func hasFoldPrefix(s, prefix string) bool {
+	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
+}
+
+func cutFoldPrefix(s, prefix string) (string, bool) {
+	if !hasFoldPrefix(s, prefix) {
+		return s, false
+	}
+	return s[len(prefix):], true
+}
+
+func indexFold(s, substr string) int {
+	return strings.Index(strings.ToLower(s), strings.ToLower(substr))
+}
+
+func unwrapToolCallBody(rest, closeTag string) (string, bool) {
+	if body, ok := strings.CutSuffix(rest, closeTag); ok {
+		return body, true
+	}
+	if end := strings.LastIndex(rest, closeTag); end >= 0 && isTrailingHarnessMetadata(rest[end+len(closeTag):]) {
+		return rest[:end], true
+	}
+	return "", false
+}
+
+// isTrailingHarnessMetadata reports whether suffix consists solely of empty
+// host request envelopes or metadata blocks (such as <user_request></user_request>
+// and <ADDITIONAL_METADATA>...</ADDITIONAL_METADATA>) that some models echo after
+// </function_calls>. Non-empty simulated turns and ordinary prose return false.
+func trimSpeakerLabelBeforeRequest(s string) string {
+	if label, rest, ok := strings.Cut(s, "\n"); ok {
+		trimmedLabel := strings.TrimSpace(label)
+		trimmedRest := strings.TrimSpace(rest)
+		if (trimmedLabel == "ユーザー" || strings.EqualFold(trimmedLabel, "user")) && hasFoldPrefix(trimmedRest, "<user_request>") {
+			return trimmedRest
+		}
+	}
+	return s
+}
+
+func isTrailingHarnessMetadata(suffix string) bool {
+	s := strings.TrimSpace(suffix)
+	if s == "" {
+		return false
+	}
+	matched := false
+	for s != "" {
+		s = trimSpeakerLabelBeforeRequest(s)
+		if rest, ok := cutFoldPrefix(s, "<user_request>"); ok {
+			end := indexFold(rest, "</user_request>")
+			if end < 0 || strings.TrimSpace(rest[:end]) != "" {
+				return false
+			}
+			s = strings.TrimSpace(rest[end+len("</user_request>"):])
+			matched = true
+			continue
+		}
+		consumed := false
+		for _, tag := range [...]struct{ open, close string }{
+			{"<additional_metadata>", "</additional_metadata>"},
+			{"<user_settings_change>", "</user_settings_change>"},
+		} {
+			if rest, ok := cutFoldPrefix(s, tag.open); ok {
+				end := indexFold(rest, tag.close)
+				if end < 0 {
+					return false
+				}
+				inner := rest[:end]
+				if simulatedTurnHeader.MatchString(strings.TrimSpace(inner)) ||
+					strings.Contains(inner, "[The client-side tools listed earlier in this conversation are still available.") ||
+					strings.Contains(inner, "<invoke") ||
+					strings.Contains(inner, "<function_calls>") {
+					return false
+				}
+				s = strings.TrimSpace(rest[end+len(tag.close):])
+				matched = true
+				consumed = true
+				break
+			}
+		}
+		if !consumed {
+			return false
+		}
+	}
+	return matched
+}
 
 // parseToolCalls accepts only a complete leading wrapper, and validates the whole
 // block before returning any calls.
@@ -871,7 +958,7 @@ func parseToolCallsWithReason(response string, tools []json.RawMessage, names []
 	text := strings.TrimSpace(response)
 	for _, wrapper := range toolCallWrappers {
 		if rest, leading := strings.CutPrefix(text, wrapper.open); leading {
-			if body, complete := strings.CutSuffix(rest, wrapper.close); complete {
+			if body, complete := unwrapToolCallBody(rest, wrapper.close); complete {
 				return parseInvokes(body, tools, names, nil)
 			}
 			return nil, "unclosed_wrapper"
@@ -885,15 +972,25 @@ func parseToolCallsWithReason(response string, tools []json.RawMessage, names []
 var simulatedTurnHeader = regexp.MustCompile(`^--- message(?: [0-9]+)? role=(?:tool|user)(?:[ \t]+(?:name|tool_call_id)=[^\s]+)* ---`)
 
 func simulatedToolTurn(suffix string) bool {
-	suffix = strings.TrimSpace(suffix)
 	// Some models emit a localized speaker label before the request envelope.
-	if label, rest, ok := strings.Cut(suffix, "\n"); ok && (strings.TrimSpace(label) == "ユーザー" || strings.EqualFold(strings.TrimSpace(label), "user")) && strings.HasPrefix(strings.TrimSpace(rest), "<USER_REQUEST>") {
-		suffix = strings.TrimSpace(rest)
-	}
-	if rest, ok := strings.CutPrefix(suffix, "<USER_REQUEST>"); ok {
-		suffix = strings.TrimSpace(rest)
+	suffix = trimSpeakerLabelBeforeRequest(strings.TrimSpace(suffix))
+	if hasFoldPrefix(suffix, "<user_request>") || hasFoldPrefix(suffix, "<additional_metadata>") || hasFoldPrefix(suffix, "<user_settings_change>") {
+		return true
 	}
 	return simulatedTurnHeader.MatchString(suffix) || strings.HasPrefix(suffix, "[The client-side tools listed earlier in this conversation are still available.")
+}
+
+func isInvokeTagStart(s string) bool {
+	rest, ok := strings.CutPrefix(s, "<invoke")
+	if !ok {
+		return false
+	}
+	return rest == "" || strings.HasPrefix(rest, ">") || strings.HasPrefix(rest, "_") || strings.TrimLeftFunc(rest, unicode.IsSpace) != rest
+}
+
+func trailingToolMarkup(suffix string) bool {
+	s := strings.TrimSpace(suffix)
+	return isInvokeTagStart(s) || strings.HasPrefix(s, "<function_calls>")
 }
 
 // decodeToolReply separates rejected tool attempts from ordinary text without
@@ -914,15 +1011,19 @@ func decodeToolReplyReason(response string, tools []json.RawMessage, rejection *
 			// A closed example followed by prose still belongs in the text channel.
 			if end := strings.LastIndex(body, wrapper.close); end >= 0 && end+len(wrapper.close) < len(body) {
 				if _, example := parseToolCalls(text[:len(wrapper.open)+end+len(wrapper.close)], tools); example {
-					if !simulatedToolTurn(body[end+len(wrapper.close):]) {
+					suffix := body[end+len(wrapper.close):]
+					switch {
+					case simulatedToolTurn(suffix):
+						reason = "simulated_tool_turn"
+					case trailingToolMarkup(suffix):
+						reason = "invalid_invoke"
+					default:
 						return nil, false, nil
 					}
-					reason = "simulated_tool_turn"
 				}
 			}
 			body = strings.TrimSpace(body)
-			if rest, invoke := strings.CutPrefix(body, "<invoke"); invoke &&
-				(rest == "" || strings.HasPrefix(rest, ">") || strings.TrimLeftFunc(rest, unicode.IsSpace) != rest) {
+			if isInvokeTagStart(body) {
 				if rejection != nil {
 					*rejection = reason
 				}
@@ -971,18 +1072,26 @@ func parseInvokes(body string, tools []json.RawMessage, names []string, fixes *[
 		if m == nil {
 			return nil, "invalid_invoke"
 		}
+		selfClosing := m[3] == "/"
 		body = strings.TrimLeftFunc(body[len(m[0]):], unicode.IsSpace)
-		name := resolveToolName(m[1], names)
+		rawName := m[1]
+		if rawName == "" {
+			rawName = m[2]
+		}
+		name := resolveToolName(rawName, names)
 		if !slices.Contains(names, name) {
 			return nil, "unknown_tool"
 		}
 		args := map[string]any{}
-		for !strings.HasPrefix(body, "</invoke>") {
+		for !selfClosing && !strings.HasPrefix(body, "</invoke>") {
 			param := parameterPattern.FindStringSubmatch(body)
 			if param == nil {
 				return nil, "invalid_parameter_tag"
 			}
 			key := param[1]
+			if key == "" {
+				key = param[2]
+			}
 			schema, declared := propertiesByTool[name][key]
 			if !declared {
 				return nil, "undeclared_parameter"
@@ -1039,7 +1148,9 @@ func parseInvokes(body string, tools []json.RawMessage, names []string, fixes *[
 				args[key] = json.RawMessage(value)
 			}
 		}
-		body = body[len("</invoke>"):]
+		if !selfClosing {
+			body = body[len("</invoke>"):]
+		}
 		raw, _ := json.Marshal(args)
 		i := len(calls)
 		calls = append(calls, openAIToolCall{Index: i, ID: fmt.Sprintf("call_%s_%d", newCallID(), i), Type: "function", Function: openAIFunctionCallDesc{Name: name, Arguments: string(raw)}})
@@ -1354,8 +1465,15 @@ func openAIUsage(usage agyUsage) map[string]any {
 	if usage.ThinkingTokens > 0 {
 		out["completion_tokens_details"] = map[string]any{"reasoning_tokens": usage.ThinkingTokens}
 	}
-	if usage.CacheReadTokens > 0 {
-		out["prompt_tokens_details"] = map[string]any{"cached_tokens": usage.CacheReadTokens}
+	if usage.CacheReadTokens > 0 || usage.CacheWriteTokens > 0 {
+		details := map[string]any{}
+		if usage.CacheReadTokens > 0 {
+			details["cached_tokens"] = usage.CacheReadTokens
+		}
+		if usage.CacheWriteTokens > 0 {
+			details["cache_write_tokens"] = usage.CacheWriteTokens
+		}
+		out["prompt_tokens_details"] = details
 	}
 	return out
 }
