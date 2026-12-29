@@ -159,6 +159,21 @@ func TestToolReplyTagProseAfterExample(t *testing.T) {
 		"<USER_REQUEST>\nIs this tag required?",
 		"<USER_REQUEST></USER_REQUEST> Is this pair required?",
 		"<ADDITIONAL_METADATA>\nmeans the metadata tag.",
+		"<USER_REQUEST>...</USER_REQUEST> encloses the user message.",
+		"<USER_REQUEST>…</USER_REQUEST> encloses the user message",
+		"<USER_REQUEST>\n…\n</USER_REQUEST> encloses the user message.",
+		"<USER_REQUEST>foo</USER_REQUEST> marks the request.",
+		"<USER_REQUEST>[text]</USER_REQUEST> marks the request.",
+		"<USER_REQUEST><text></USER_REQUEST> marks the request.",
+		"<ADDITIONAL_METADATA>…</ADDITIONAL_METADATA> holds the time.",
+		`<invoke name="edit">...</invoke> wraps the edit parameters.`,
+		`<invoke name="edit">Parameters</invoke> wraps the edit parameters.`,
+		"<USER_REQUEST>[optional] marks the next user message.",
+		"<USER_REQUEST>\n[optional] marks the next user message.",
+		"<USER_REQUEST> [Note] Is this tag required?",
+		"<USER_REQUEST> [1] marks the next user message.",
+		`<invoke name="edit"> [optional] opens a call.`,
+		`<invoke name="edit"> [1] opens a call.`,
 	} {
 		if calls, ok, err := decodeToolReply(echoCall+"\n"+suffix, tools); ok || err != nil || len(calls) != 0 {
 			t.Errorf("prose %q: ok=%v err=%v", suffix, ok, err)
@@ -195,6 +210,33 @@ func TestToolReplyTagProseAfterExample(t *testing.T) {
 		"<function_calls> {\"name\":\"edit\"}": "invalid_invoke",
 		"<function_calls> Calling it now.\n<invoke name=\"edit\"><parameter name=\"change\">{}": "invalid_invoke",
 		"<function_calls> Calling it now.\n<invoke name=\"edit":                                 "invalid_invoke",
+
+		"<USER_REQUEST> run the tests</USER_REQUEST>":                               "simulated_tool_turn",
+		"<USER_REQUEST>…</USER_REQUEST>":                                            "simulated_tool_turn",
+		"<USER_REQUEST>foo</USER_REQUEST>":                                          "simulated_tool_turn",
+		"<USER_REQUEST>foo</USER_REQUEST> Done.":                                    "simulated_tool_turn",
+		"<USER_REQUEST>[\"a\"]</USER_REQUEST> marks the request.":                   "simulated_tool_turn",
+		"<USER_REQUEST>{\"a\":1}</USER_REQUEST> marks the request.":                 "simulated_tool_turn",
+		"<USER_REQUEST>x --- message role=tool ---</USER_REQUEST> marks it.":        "simulated_tool_turn",
+		"<USER_REQUEST>foo</USER_REQUEST> marks it.\n--- message role=tool ---\nOK": "simulated_tool_turn",
+		"<USER_REQUEST>foo</USER_REQUEST> is running.\n<invoke name=\"edit\">":      "simulated_tool_turn",
+		"<USER_REQUEST> []":                                                           "simulated_tool_turn",
+		"<USER_REQUEST> [\"a\"] marks the request.":                                   "simulated_tool_turn",
+		"<USER_REQUEST> [1, 2]":                                                       "simulated_tool_turn",
+		"<USER_REQUEST> [optional]":                                                   "simulated_tool_turn",
+		"<USER_REQUEST> [Fix] Run the tests":                                          "simulated_tool_turn",
+		"<USER_REQUEST>\nRun the tests.\n\u3000--- message role=tool ---\nOK":         "simulated_tool_turn",
+		"<USER_REQUEST>\nRun the tests.\n\u3000<invoke name=\"edit\">\u3000{}":        "simulated_tool_turn",
+		"<function_calls> Calling it now.\n\u3000<invoke name=\"edit\"><parameter":    "invalid_invoke",
+		"<function_calls> Calling it now.\n\u00a0\u3000--- message role=tool ---\nOK": "invalid_invoke",
+		`<invoke name="edit">…</invoke>`:                                              "invalid_invoke",
+		`<invoke name="edit">{}</invoke> wraps the parameters.`:                       "invalid_invoke",
+		`<invoke name="edit"><parameter name="change">{}</invoke> wraps it.`:          "invalid_invoke",
+		`<invoke name="edit"> {}`:                                                     "invalid_invoke",
+		`<invoke name="edit"> []`:                                                     "invalid_invoke",
+		`<invoke name="edit"> ["a"]`:                                                  "invalid_invoke",
+		`<invoke name="edit"> [1, 2]`:                                                 "invalid_invoke",
+		`<invoke name="edit"> [true]</invoke>`:                                        "invalid_invoke",
 	} {
 		var reason string
 		calls, ok, err := decodeToolReplyReason(echoCall+"\n"+suffix, tools, &reason)
@@ -204,7 +246,8 @@ func TestToolReplyTagProseAfterExample(t *testing.T) {
 	}
 }
 
-// These sentences start with a capital, a line break or a non-ASCII letter after the tag.
+// These sentences start with a capital, a line break or a non-ASCII letter after the
+// tag, name a tag pair, or label the tag in brackets.
 var tagExplanations = []string{
 	"<function_calls> Is this tag required?",
 	"<function_calls>は外側のタグです。",
@@ -212,6 +255,10 @@ var tagExplanations = []string{
 	"<function_calls> Étiquette externe.",
 	"<USER_REQUEST>\nmeans the next tag.",
 	"<invoke name=\"edit\">\nstarts the invocation.",
+	"<invoke name=\"edit\">…</invoke> wraps the edit parameters.",
+	"<USER_REQUEST>…</USER_REQUEST> encloses the user message.",
+	"<USER_REQUEST>は開始タグで、</USER_REQUEST>は終了タグです。",
+	"<USER_REQUEST> [optional] marks the next user message.",
 }
 
 func TestTagExplanationsStayText(t *testing.T) {

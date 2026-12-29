@@ -986,7 +986,7 @@ func parseToolCallsWithReason(response string, tools []json.RawMessage, names []
 var simulatedTurnHeader = regexp.MustCompile(`^--- message(?: [0-9]+)? role=(?:tool|user)(?:[ \t]+(?:name|tool_call_id)=[^\s]+)* ---`)
 
 // transcriptLine finds the same header, or the tool reminder, at the start of any line.
-var transcriptLine = regexp.MustCompile(`(?m)^[ \t]*(?:--- message(?: [0-9]+)? role=|\[The client-side tools listed earlier)`)
+var transcriptLine = regexp.MustCompile(`(?m)^[\s\p{Z}]*(?:--- message(?: [0-9]+)? role=|\[The client-side tools listed earlier)`)
 
 func simulatedToolTurn(suffix string) bool {
 	// Some models emit a localized speaker label before the request envelope.
@@ -1009,12 +1009,26 @@ var proseContinuation = regexp.MustCompile(`^(?:[,;:.)]|[ \t]+[^\s\p{Lu}<{\[])`)
 // proseSentence matches text with sentence punctuation that does not open with markup or JSON.
 var proseSentence = regexp.MustCompile(`^[^<{\[](?s:.*?)(?:[.?!…](?:["')\]]*)(?:\s|\z)|[。？！؟])`)
 
+// jsonStart matches a fenced call, an object or an array, but not a label such as
+// "[optional]" or "[1] marks".
+const jsonStart = "```tool_calls" + `|\{\s*(?:["}]|\z)|\[\s*(?:[\[{"\]]|\z|(?:-?[0-9]|true\b|false\b|null\b)[^\]]*\]?\s*(?:\z|<))`
+
 // callContent matches what a call tag holds when it opens a call: markup, JSON or
 // nothing before the reply ends.
-var callContent = regexp.MustCompile(`^(?:\z|<|` + "```tool_calls" + `|\{\s*(?:["}]|\z)|\[\s*(?:[\[{"\]]|\z))`)
+var callContent = regexp.MustCompile(`^(?:\z|<|` + jsonStart + `)`)
+
+var (
+	// filledPair matches the inside of a tag pair that holds a turn or a call.
+	filledPair = regexp.MustCompile(`(?i)^\s*(?:` + jsonStart + `)|--- message(?: [0-9]+)? role=|<user_request|<function_calls|<invoke|<parameter`)
+	// placeholder matches the inside of a tag pair without words, such as "…".
+	placeholder = regexp.MustCompile(`^[\s\p{P}]*$`)
+	// unspacedLetter matches scripts that continue a sentence without a space or a capital.
+	unspacedLetter = regexp.MustCompile(`^\p{Lo}`)
+	bracketLabel   = regexp.MustCompile(`^(\s*)\[[^\[\]{}"\n]+\]`)
+)
 
 // invokeLine matches a line that opens an invoke with content, or that is cut off inside its tag.
-var invokeLine = regexp.MustCompile(`(?m)^[ \t]*<invoke[\s_][^>]*(?:\z|>\s*(?:\z|[<{]))`)
+var invokeLine = regexp.MustCompile(`(?m)^[\s\p{Z}]*<invoke[\s_][^>]*(?:\z|>[\s\p{Z}]*(?:\z|[<{]))`)
 
 // textAfterTag returns the text that follows an opening tag, or its closing tag when
 // there is one. ok is false when the text holds a transcript or the tags enclose content.
@@ -1023,13 +1037,23 @@ func textAfterTag(rest, closeTag string) (string, bool) {
 		return "", false
 	}
 	if end := indexFold(rest, closeTag); end >= 0 {
-		inner := rest[:end]
-		if strings.TrimSpace(inner) != "" && !proseContinuation.MatchString(inner) {
+		inner, after := rest[:end], rest[end+len(closeTag):]
+		if strings.TrimSpace(inner) != "" && !proseContinuation.MatchString(inner) &&
+			(filledPair.MatchString(inner) || !placeholder.MatchString(inner) && !explainsPair(after)) {
 			return "", false
 		}
-		rest = rest[end+len(closeTag):]
+		rest = after
 	}
 	return rest, true
+}
+
+// explainsPair reports whether after, the text behind a closing tag, goes on as a full
+// sentence about the pair: "<tag>text</tag> marks the request."
+// shortcut: a filled request followed by such a sentence also stays text, because
+// only its meaning differs; upgrade if models start to answer such requests that way.
+func explainsPair(after string) bool {
+	return (proseContinuation.MatchString(after) || unspacedLetter.MatchString(after)) &&
+		proseSentence.MatchString(strings.TrimSpace(after)) && !invokeLine.MatchString(after)
 }
 
 // explainsEnvelope reports whether rest, the text after an envelope's opening tag, is
@@ -1038,6 +1062,7 @@ func textAfterTag(rest, closeTag string) (string, bool) {
 // only its meaning differs; upgrade if models start to cut requests off that way.
 func explainsEnvelope(rest, closeTag string) bool {
 	rest, ok := textAfterTag(rest, closeTag)
+	rest = bracketLabel.ReplaceAllString(rest, "$1")
 	return ok && (proseContinuation.MatchString(rest) ||
 		proseSentence.MatchString(strings.TrimSpace(rest)) && !invokeLine.MatchString(rest))
 }
