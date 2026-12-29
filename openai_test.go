@@ -1836,7 +1836,7 @@ func TestDecodeToolReplyRejectsUnsafeParameterRecovery(t *testing.T) {
 
 func TestDecodeToolReplyXMLVariantsAndTrailingMetadata(t *testing.T) {
 	tools := declaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"bash","parameters":{"properties":{"command":{"type":"string"},"timeout":{"type":"number"}}}}},{"type":"function","function":{"name":"get_time","parameters":{"properties":{}}}}]}`))
-	const metaTail = "\n" + "<user_request>\n</user_request>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-28T23:26:47+01:00.\n</ADDITIONAL_METADATA>"
+	const metaTail = "\n" + "<user_request>\n</user_request>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-01-01T12:00:00Z.\n</ADDITIONAL_METADATA>"
 	const settingsTail = "\n<USER_SETTINGS_CHANGE>\nModel changed.\n</USER_SETTINGS_CHANGE>"
 	const bashCall = "<function_calls>\n<invoke name=\"bash\">\n<parameter name=\"command\">ls -la</parameter>\n</invoke>\n</function_calls>"
 
@@ -2018,7 +2018,7 @@ done
 		"<func",
 		"tion_calls>\n<inv",
 		"oke name=\"bash\">\n<parameter name=\"command\">ls -la</parameter>\n</invoke>\n</function_calls>",
-		"\n<user_request>\n</user_request>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-28T23:26:47+01:00.\n</ADDITIONAL_METADATA>",
+		"\n<user_request>\n</user_request>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-01-01T12:00:00Z.\n</ADDITIONAL_METADATA>",
 	}
 
 	t.Run("gemini stream mid-tag split emits functionCall and balanced usage", func(t *testing.T) {

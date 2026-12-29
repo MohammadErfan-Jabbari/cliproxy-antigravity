@@ -1037,11 +1037,7 @@ func executeImage(req rpcExecutorRequest) (executorResponse, error) {
 			B64JSON:  base64.StdEncoding.EncodeToString(imgBytes),
 			MIMEType: imgMIME,
 		})
-		totalUsage.InputTokens += usage.InputTokens
-		totalUsage.OutputTokens += usage.OutputTokens
-		totalUsage.ThinkingTokens += usage.ThinkingTokens
-		totalUsage.CacheReadTokens += usage.CacheReadTokens
-		totalUsage.TotalTokens += usage.TotalTokens
+		totalUsage.addTurn(usage)
 	}
 
 	respBody := openAIImageResponse{

@@ -1156,19 +1156,19 @@ func acpUsageToAgy(raw json.RawMessage) agyUsage {
 	_ = json.Unmarshal(raw, &u)
 	// ACP inputTokens excludes cache reads; OpenAI prompt_tokens counts them (cached_tokens is a subset).
 	input := u.InputTokens + u.CachedReadTokens
-	if u.CachedWriteTokens > 0 {
-		// Include cache writes in total prompt tokens unless totalTokens already reconciles without them.
-		alreadyIncluded := u.TotalTokens > 0 && (u.TotalTokens == input+u.OutputTokens || u.TotalTokens == input+u.OutputTokens+u.ThoughtTokens)
-		if !alreadyIncluded {
-			input += u.CachedWriteTokens
-		}
-	}
-	// agy ACP outputTokens already includes thoughtTokens (matching OpenAI completion_tokens).
-	// Normalize exclusive outputTokens when thoughtTokens exceeds it or totalTokens proves exclusion.
+	withWrites := input + u.CachedWriteTokens
+	// agy ACP outputTokens normally includes thoughtTokens (like OpenAI completion_tokens), so a total
+	// that reconciles that way wins ties. Treat output as exclusive only when thoughts exceed it or
+	// when the total reconciles in no other way.
 	output := u.OutputTokens
-	if u.ThoughtTokens > 0 && (output < u.ThoughtTokens ||
-		(u.TotalTokens > 0 && (u.TotalTokens == input+output+u.ThoughtTokens || u.TotalTokens == u.InputTokens+output+u.ThoughtTokens))) {
+	inclusive := u.TotalTokens == input+output || u.TotalTokens == withWrites+output
+	exclusive := u.TotalTokens == input+output+u.ThoughtTokens || u.TotalTokens == withWrites+output+u.ThoughtTokens
+	if output < u.ThoughtTokens || (u.TotalTokens > 0 && !inclusive && exclusive) {
 		output += u.ThoughtTokens
+	}
+	// Count cache writes as prompt tokens unless the total shows that inputTokens already has them.
+	if u.TotalTokens == 0 || (u.TotalTokens != input+output && u.TotalTokens != input+u.OutputTokens) {
+		input = withWrites
 	}
 	return agyUsage{
 		InputTokens:      input,
