@@ -15,7 +15,7 @@ func testUsage() agyUsage {
 	return agyUsage{InputTokens: 10, OutputTokens: 5, ThinkingTokens: 2, CacheReadTokens: 4, TotalTokens: 15}
 }
 
-const testUsageMetadataJSON = `{"cachedContentTokenCount":4,"candidatesTokenCount":5,"promptTokenCount":10,"thoughtsTokenCount":2,"totalTokenCount":15}`
+const testUsageMetadataJSON = `{"cachedContentTokenCount":4,"candidatesTokenCount":3,"promptTokenCount":10,"thoughtsTokenCount":2,"totalTokenCount":15}`
 
 func testGrounding(t *testing.T) map[string]any {
 	t.Helper()
@@ -255,5 +255,262 @@ func TestExecutorOutputCompletionFollowsFormat(t *testing.T) {
 	chat, err := outputFor(rpcExecutorRequest{Format: "openai", Model: "agy/m"}).completion(rpcExecutorRequest{Format: "openai", Model: "agy/m"}, result, map[string]any{"webSearchQueries": []string{"q"}})
 	if err != nil || !strings.Contains(string(chat), `"object":"chat.completion"`) || strings.Contains(string(chat), "groundingMetadata") {
 		t.Fatalf("chat-completions output must stay a chat completion without grounding, got %s (%v)", chat, err)
+	}
+}
+
+func TestACPToGeminiUsageAccounting(t *testing.T) {
+	tests := []struct {
+		name           string
+		rawACP         string
+		wantPrompt     int
+		wantCandidates int
+		wantThoughts   int
+		wantCachedRead int
+		wantCacheWrite int
+		wantTotal      int
+	}{
+		{
+			name:           "inclusive ACP output with heavy thinking",
+			rawACP:         `{"inputTokens":2000,"cachedReadTokens":98000,"outputTokens":30946,"thoughtTokens":30868,"totalTokens":130946}`,
+			wantPrompt:     100000,
+			wantCandidates: 78,
+			wantThoughts:   30868,
+			wantCachedRead: 98000,
+			wantTotal:      130946,
+		},
+		{
+			name:           "inclusive ACP output without totalTokens",
+			rawACP:         `{"inputTokens":10,"cachedReadTokens":5,"outputTokens":4,"thoughtTokens":1}`,
+			wantPrompt:     15,
+			wantCandidates: 3,
+			wantThoughts:   1,
+			wantCachedRead: 5,
+			wantTotal:      19,
+		},
+		{
+			name:           "all output is thinking",
+			rawACP:         `{"inputTokens":100,"outputTokens":50,"thoughtTokens":50,"totalTokens":150}`,
+			wantPrompt:     100,
+			wantCandidates: 0,
+			wantThoughts:   50,
+			wantTotal:      150,
+		},
+		{
+			name:           "no thinking tokens",
+			rawACP:         `{"inputTokens":40,"cachedReadTokens":60,"outputTokens":25,"totalTokens":125}`,
+			wantPrompt:     100,
+			wantCandidates: 25,
+			wantCachedRead: 60,
+			wantTotal:      125,
+		},
+		{
+			name:           "defensive exclusive output smaller than thoughts",
+			rawACP:         `{"inputTokens":100,"outputTokens":20,"thoughtTokens":50,"totalTokens":170}`,
+			wantPrompt:     100,
+			wantCandidates: 20,
+			wantThoughts:   50,
+			wantTotal:      170,
+		},
+		{
+			name:           "defensive exclusive output proven by totalTokens",
+			rawACP:         `{"inputTokens":100,"outputTokens":60,"thoughtTokens":40,"totalTokens":200}`,
+			wantPrompt:     100,
+			wantCandidates: 60,
+			wantThoughts:   40,
+			wantTotal:      200,
+		},
+		{
+			name:           "cache writes excluded from inputTokens",
+			rawACP:         `{"inputTokens":100,"cachedReadTokens":800,"cachedWriteTokens":200,"outputTokens":50,"thoughtTokens":20,"totalTokens":1150}`,
+			wantPrompt:     1100,
+			wantCandidates: 30,
+			wantThoughts:   20,
+			wantCachedRead: 800,
+			wantCacheWrite: 200,
+			wantTotal:      1150,
+		},
+		{
+			name:           "cache writes already included in inputTokens",
+			rawACP:         `{"inputTokens":300,"cachedReadTokens":800,"cachedWriteTokens":200,"outputTokens":50,"thoughtTokens":20,"totalTokens":1150}`,
+			wantPrompt:     1100,
+			wantCandidates: 30,
+			wantThoughts:   20,
+			wantCachedRead: 800,
+			wantCacheWrite: 200,
+			wantTotal:      1150,
+		},
+		{
+			name:           "tie: cache reads equal thoughts",
+			rawACP:         `{"inputTokens":100,"cachedReadTokens":20,"outputTokens":30,"thoughtTokens":20,"totalTokens":150}`,
+			wantPrompt:     120,
+			wantCandidates: 10,
+			wantThoughts:   20,
+			wantCachedRead: 20,
+			wantTotal:      150,
+		},
+		{
+			name:           "tie: reads plus writes equal thoughts",
+			rawACP:         `{"inputTokens":100,"cachedReadTokens":12,"cachedWriteTokens":8,"outputTokens":30,"thoughtTokens":20,"totalTokens":150}`,
+			wantPrompt:     120,
+			wantCandidates: 10,
+			wantThoughts:   20,
+			wantCachedRead: 12,
+			wantCacheWrite: 8,
+			wantTotal:      150,
+		},
+		{
+			name:           "tie: larger reads equal thoughts",
+			rawACP:         `{"inputTokens":100,"cachedReadTokens":50,"outputTokens":80,"thoughtTokens":50,"totalTokens":230}`,
+			wantPrompt:     150,
+			wantCandidates: 30,
+			wantThoughts:   50,
+			wantCachedRead: 50,
+			wantTotal:      230,
+		},
+		{
+			name:           "tie: cache writes equal thoughts",
+			rawACP:         `{"inputTokens":100,"cachedReadTokens":60,"cachedWriteTokens":50,"outputTokens":80,"thoughtTokens":50,"totalTokens":290}`,
+			wantPrompt:     210,
+			wantCandidates: 30,
+			wantThoughts:   50,
+			wantCachedRead: 60,
+			wantCacheWrite: 50,
+			wantTotal:      290,
+		},
+		{
+			name:           "tie: writes inside input with reads equal to thoughts",
+			rawACP:         `{"inputTokens":100,"cachedReadTokens":20,"cachedWriteTokens":5,"outputTokens":30,"thoughtTokens":20,"totalTokens":150}`,
+			wantPrompt:     120,
+			wantCandidates: 10,
+			wantThoughts:   20,
+			wantCachedRead: 20,
+			wantCacheWrite: 5,
+			wantTotal:      150,
+		},
+		{
+			name:           "exclusive output with cache reads and writes",
+			rawACP:         `{"inputTokens":100,"cachedReadTokens":8,"cachedWriteTokens":9,"outputTokens":30,"thoughtTokens":20,"totalTokens":167}`,
+			wantPrompt:     117,
+			wantCandidates: 30,
+			wantThoughts:   20,
+			wantCachedRead: 8,
+			wantCacheWrite: 9,
+			wantTotal:      167,
+		},
+		{
+			name:           "exclusive output with writes inside input",
+			rawACP:         `{"inputTokens":100,"cachedReadTokens":8,"cachedWriteTokens":9,"outputTokens":30,"thoughtTokens":20,"totalTokens":158}`,
+			wantPrompt:     108,
+			wantCandidates: 30,
+			wantThoughts:   20,
+			wantCachedRead: 8,
+			wantCacheWrite: 9,
+			wantTotal:      158,
+		},
+		{
+			name:           "exclusive output below thoughts with cache writes equal to thoughts",
+			rawACP:         `{"inputTokens":100,"cachedReadTokens":10,"cachedWriteTokens":50,"outputTokens":20,"thoughtTokens":50,"totalTokens":180}`,
+			wantPrompt:     110,
+			wantCandidates: 20,
+			wantThoughts:   50,
+			wantCachedRead: 10,
+			wantCacheWrite: 50,
+			wantTotal:      180,
+		},
+		{
+			name:           "exclusive output below thoughts without a total",
+			rawACP:         `{"inputTokens":100,"cachedReadTokens":8,"cachedWriteTokens":9,"outputTokens":30,"thoughtTokens":40,"totalTokens":0}`,
+			wantPrompt:     117,
+			wantCandidates: 30,
+			wantThoughts:   40,
+			wantCachedRead: 8,
+			wantCacheWrite: 9,
+			wantTotal:      187,
+		},
+		{
+			name:           "inclusive output with cache writes and a zero total",
+			rawACP:         `{"inputTokens":100,"cachedReadTokens":60,"cachedWriteTokens":30,"outputTokens":50,"thoughtTokens":20,"totalTokens":0}`,
+			wantPrompt:     190,
+			wantCandidates: 30,
+			wantThoughts:   20,
+			wantCachedRead: 60,
+			wantCacheWrite: 30,
+			wantTotal:      240,
+		},
+		{
+			name:           "cache write only does not populate cachedContentTokenCount",
+			rawACP:         `{"inputTokens":500,"cachedWriteTokens":4096,"outputTokens":30,"thoughtTokens":10}`,
+			wantPrompt:     4596,
+			wantCandidates: 20,
+			wantThoughts:   10,
+			wantCacheWrite: 4096,
+			wantTotal:      4626,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			agyU := acpUsageToAgy(json.RawMessage(tc.rawACP))
+			openAI := openAIUsage(agyU)
+			if openAI["prompt_tokens"] != tc.wantPrompt {
+				t.Fatalf("openAI prompt_tokens = %v, want %d", openAI["prompt_tokens"], tc.wantPrompt)
+			}
+			if openAI["completion_tokens"] != tc.wantCandidates+tc.wantThoughts {
+				t.Fatalf("openAI completion_tokens = %v, want %d", openAI["completion_tokens"], tc.wantCandidates+tc.wantThoughts)
+			}
+			if openAI["total_tokens"] != tc.wantTotal {
+				t.Fatalf("openAI total_tokens = %v, want %d", openAI["total_tokens"], tc.wantTotal)
+			}
+			if tc.wantCacheWrite > 0 {
+				details, ok := openAI["prompt_tokens_details"].(map[string]any)
+				if !ok || details["cache_write_tokens"] != tc.wantCacheWrite {
+					t.Fatalf("openAI cache_write_tokens = %#v, want %d", openAI["prompt_tokens_details"], tc.wantCacheWrite)
+				}
+			}
+
+			meta := geminiUsageMetadata(openAI)
+			if meta["promptTokenCount"] != tc.wantPrompt {
+				t.Fatalf("promptTokenCount = %v, want %d", meta["promptTokenCount"], tc.wantPrompt)
+			}
+			if meta["candidatesTokenCount"] != tc.wantCandidates {
+				t.Fatalf("candidatesTokenCount = %v, want %d", meta["candidatesTokenCount"], tc.wantCandidates)
+			}
+			if meta["totalTokenCount"] != tc.wantTotal {
+				t.Fatalf("totalTokenCount = %v, want %d", meta["totalTokenCount"], tc.wantTotal)
+			}
+			gotThoughts, hasThoughts := meta["thoughtsTokenCount"]
+			if tc.wantThoughts > 0 {
+				if !hasThoughts || gotThoughts != tc.wantThoughts {
+					t.Fatalf("thoughtsTokenCount = %v (present=%v), want %d", gotThoughts, hasThoughts, tc.wantThoughts)
+				}
+			} else if hasThoughts {
+				t.Fatalf("unexpected thoughtsTokenCount = %v", gotThoughts)
+			}
+			gotCached, hasCached := meta["cachedContentTokenCount"]
+			if tc.wantCachedRead > 0 {
+				if !hasCached || gotCached != tc.wantCachedRead {
+					t.Fatalf("cachedContentTokenCount = %v (present=%v), want %d", gotCached, hasCached, tc.wantCachedRead)
+				}
+			} else if hasCached {
+				t.Fatalf("cachedContentTokenCount must be omitted when cache reads are zero, got %v", gotCached)
+			}
+			// Core Gemini invariant: prompt + candidates + thoughts == total.
+			if tc.wantPrompt+tc.wantCandidates+tc.wantThoughts != tc.wantTotal {
+				t.Fatalf("invariant broken: %d + %d + %d != %d", tc.wantPrompt, tc.wantCandidates, tc.wantThoughts, tc.wantTotal)
+			}
+		})
+	}
+}
+
+func TestUsageAddTurnAndPrintCacheWrite(t *testing.T) {
+	u := agyUsage{InputTokens: 100, OutputTokens: 20, ThinkingTokens: 5, CacheReadTokens: 40, CacheWriteTokens: 10, TotalTokens: 120}
+	u.addTurn(agyUsage{InputTokens: 50, OutputTokens: 10, ThinkingTokens: 3, CacheReadTokens: 20, CacheWriteTokens: 5, TotalTokens: 60})
+	if u.CacheWriteTokens != 15 || u.TotalTokens != 180 || u.ThinkingTokens != 8 {
+		t.Fatalf("addTurn lost fields: %+v", u)
+	}
+	p := agyUsage{InputTokens: 100, OutputTokens: 20, CacheReadTokens: 50, CacheWriteTokens: 30, TotalTokens: 120}
+	p.includePrintCache()
+	if p.InputTokens != 180 || p.TotalTokens != 200 {
+		t.Fatalf("includePrintCache = %+v, want input=180 total=200", p)
 	}
 }

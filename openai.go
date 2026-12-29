@@ -853,9 +853,110 @@ var toolCallWrappers = [...]struct{ open, close string }{
 }
 
 var (
-	invokePattern    = regexp.MustCompile(`^<invoke name="([^"<>]+)"(?: id="[^"<>]*")?\s*>`)
-	parameterPattern = regexp.MustCompile(`^<parameter name="([^"<>]+)">`)
+	invokePattern    = regexp.MustCompile(`^<invoke\s+(id=(?:"[^"<>]*"|'[^'<>]*')\s+)?name=(?:"([^"<>]+)"|'([^'<>]+)')(\s+id=(?:"[^"<>]*"|'[^'<>]*'))?\s*(/?)>`)
+	parameterPattern = regexp.MustCompile(`^<parameter\s+name=(?:"([^"<>]+)"|'([^'<>]+)')\s*>`)
 )
+
+func hasFoldPrefix(s, prefix string) bool {
+	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
+}
+
+func cutFoldPrefix(s, prefix string) (string, bool) {
+	if !hasFoldPrefix(s, prefix) {
+		return s, false
+	}
+	return s[len(prefix):], true
+}
+
+// indexFold finds an ASCII tag in the original bytes. Searching a lowercased copy
+// would shift offsets, because lowercasing can change a character's byte length.
+func indexFold(s, tag string) int {
+	for i := 0; i+len(tag) <= len(s); i++ {
+		if hasFoldPrefix(s[i:], tag) {
+			return i
+		}
+	}
+	return -1
+}
+
+func unwrapToolCallBody(rest, closeTag string) (string, bool) {
+	if body, ok := strings.CutSuffix(rest, closeTag); ok {
+		return body, true
+	}
+	if end := strings.LastIndex(rest, closeTag); end >= 0 && isTrailingHarnessMetadata(rest[end+len(closeTag):]) {
+		return rest[:end], true
+	}
+	return "", false
+}
+
+// trimSpeakerLabelBeforeRequest drops a "user" label line that precedes a request envelope.
+func trimSpeakerLabelBeforeRequest(s string) string {
+	if label, rest, ok := strings.Cut(s, "\n"); ok {
+		trimmedLabel := strings.TrimSpace(label)
+		trimmedRest := strings.TrimSpace(rest)
+		if (trimmedLabel == "ユーザー" || strings.EqualFold(trimmedLabel, "user")) && hasFoldPrefix(trimmedRest, "<user_request>") {
+			return trimmedRest
+		}
+	}
+	return s
+}
+
+// harnessEnvelopes are the host envelopes, besides <user_request>, that some
+// models echo after a call.
+var harnessEnvelopes = [...]struct{ open, close string }{
+	{"<additional_metadata>", "</additional_metadata>"},
+	{"<user_settings_change>", "</user_settings_change>"},
+}
+
+var (
+	emptyUserRequest = regexp.MustCompile(`(?i)<user_request>\s*</user_request>`)
+	// A metadata envelope never carries turns or calls, so match these anywhere in it.
+	fabricatedTurnMarkup = regexp.MustCompile(`(?i)--- message(?: [0-9]+)? role=|\[The client-side tools listed earlier|<user_request|<invoke|<function_calls>`)
+)
+
+// isTrailingHarnessMetadata reports whether suffix consists solely of empty
+// host request envelopes or metadata blocks (such as <user_request></user_request>
+// and <ADDITIONAL_METADATA>...</ADDITIONAL_METADATA>) that some models echo after
+// </function_calls>. Non-empty simulated turns and ordinary prose return false.
+func isTrailingHarnessMetadata(suffix string) bool {
+	s := strings.TrimSpace(suffix)
+	if s == "" {
+		return false
+	}
+	matched := false
+	for s != "" {
+		s = trimSpeakerLabelBeforeRequest(s)
+		if rest, ok := cutFoldPrefix(s, "<user_request>"); ok {
+			end := indexFold(rest, "</user_request>")
+			if end < 0 || strings.TrimSpace(rest[:end]) != "" {
+				return false
+			}
+			s = strings.TrimSpace(rest[end+len("</user_request>"):])
+			matched = true
+			continue
+		}
+		consumed := false
+		for _, tag := range harnessEnvelopes {
+			if rest, ok := cutFoldPrefix(s, tag.open); ok {
+				end := indexFold(rest, tag.close)
+				if end < 0 {
+					return false
+				}
+				if fabricatedTurnMarkup.MatchString(emptyUserRequest.ReplaceAllString(rest[:end], "")) {
+					return false
+				}
+				s = strings.TrimSpace(rest[end+len(tag.close):])
+				matched = true
+				consumed = true
+				break
+			}
+		}
+		if !consumed {
+			return false
+		}
+	}
+	return matched
+}
 
 // parseToolCalls accepts only a complete leading wrapper, and validates the whole
 // block before returning any calls.
@@ -871,7 +972,7 @@ func parseToolCallsWithReason(response string, tools []json.RawMessage, names []
 	text := strings.TrimSpace(response)
 	for _, wrapper := range toolCallWrappers {
 		if rest, leading := strings.CutPrefix(text, wrapper.open); leading {
-			if body, complete := strings.CutSuffix(rest, wrapper.close); complete {
+			if body, complete := unwrapToolCallBody(rest, wrapper.close); complete {
 				return parseInvokes(body, tools, names, nil)
 			}
 			return nil, "unclosed_wrapper"
@@ -884,16 +985,114 @@ func parseToolCallsWithReason(response string, tools []json.RawMessage, names []
 // only the start of the suffix, never markers in arguments or explanatory prose.
 var simulatedTurnHeader = regexp.MustCompile(`^--- message(?: [0-9]+)? role=(?:tool|user)(?:[ \t]+(?:name|tool_call_id)=[^\s]+)* ---`)
 
+// transcriptLine finds the same header, or the tool reminder, at the start of any line.
+var transcriptLine = regexp.MustCompile(`(?m)^[\s\p{Z}]*(?:--- message(?: [0-9]+)? role=|\[The client-side tools listed earlier)`)
+
 func simulatedToolTurn(suffix string) bool {
-	suffix = strings.TrimSpace(suffix)
 	// Some models emit a localized speaker label before the request envelope.
-	if label, rest, ok := strings.Cut(suffix, "\n"); ok && (strings.TrimSpace(label) == "ユーザー" || strings.EqualFold(strings.TrimSpace(label), "user")) && strings.HasPrefix(strings.TrimSpace(rest), "<USER_REQUEST>") {
-		suffix = strings.TrimSpace(rest)
+	suffix = trimSpeakerLabelBeforeRequest(strings.TrimSpace(suffix))
+	if rest, ok := cutFoldPrefix(suffix, "<user_request>"); ok {
+		return !explainsEnvelope(rest, "</user_request>")
 	}
-	if rest, ok := strings.CutPrefix(suffix, "<USER_REQUEST>"); ok {
-		suffix = strings.TrimSpace(rest)
+	for _, tag := range harnessEnvelopes {
+		if rest, ok := cutFoldPrefix(suffix, tag.open); ok {
+			return !explainsEnvelope(rest, tag.close)
+		}
 	}
 	return simulatedTurnHeader.MatchString(suffix) || strings.HasPrefix(suffix, "[The client-side tools listed earlier in this conversation are still available.")
+}
+
+// proseContinuation matches a sentence that goes on after a tag it names: "<tag> is
+// the next tag", "<tag>, then".
+var proseContinuation = regexp.MustCompile(`^(?:[,;:.)]|[ \t]+[^\s\p{Lu}<{\[])`)
+
+// proseSentence matches text with sentence punctuation that does not open with markup or JSON.
+var proseSentence = regexp.MustCompile(`^[^<{\[](?s:.*?)(?:[.?!…](?:["')\]]*)(?:\s|\z)|[。？！؟])`)
+
+// jsonStart matches a fenced call, an object or an array, but not a label such as
+// "[optional]" or "[1] marks".
+const jsonStart = "```tool_calls" + `|\{\s*(?:["}]|\z)|\[\s*(?:[\[{"\]]|\z|(?:-?[0-9]|true\b|false\b|null\b)[^\]]*\]?\s*(?:\z|<))`
+
+// callContent matches what a call tag holds when it opens a call: markup, JSON or
+// nothing before the reply ends.
+var callContent = regexp.MustCompile(`^(?:\z|<|` + jsonStart + `)`)
+
+var (
+	// filledPair matches the inside of a tag pair that holds a turn or a call.
+	filledPair = regexp.MustCompile(`(?i)^\s*(?:` + jsonStart + `)|--- message(?: [0-9]+)? role=|<user_request|<function_calls|<invoke|<parameter`)
+	// placeholder matches the inside of a tag pair without words, such as "…".
+	placeholder = regexp.MustCompile(`^[\s\p{P}]*$`)
+	// unspacedLetter matches scripts that continue a sentence without a space or a capital.
+	unspacedLetter = regexp.MustCompile(`^\p{Lo}`)
+	bracketLabel   = regexp.MustCompile(`^(\s*)\[[^\[\]{}"\n]+\]`)
+)
+
+// invokeLine matches a line that opens an invoke with content, or that is cut off inside its tag.
+var invokeLine = regexp.MustCompile(`(?m)^[\s\p{Z}]*<invoke[\s_][^>]*(?:\z|>[\s\p{Z}]*(?:\z|[<{]))`)
+
+// textAfterTag returns the text that follows an opening tag, or its closing tag when
+// there is one. ok is false when the text holds a transcript or the tags enclose content.
+func textAfterTag(rest, closeTag string) (string, bool) {
+	if transcriptLine.MatchString(strings.TrimSpace(rest)) {
+		return "", false
+	}
+	if end := indexFold(rest, closeTag); end >= 0 {
+		inner, after := rest[:end], rest[end+len(closeTag):]
+		if strings.TrimSpace(inner) != "" && !proseContinuation.MatchString(inner) &&
+			(filledPair.MatchString(inner) || !placeholder.MatchString(inner) && !explainsPair(after)) {
+			return "", false
+		}
+		rest = after
+	}
+	return rest, true
+}
+
+// explainsPair reports whether after, the text behind a closing tag, goes on as a full
+// sentence about the pair: "<tag>text</tag> marks the request."
+// shortcut: a filled request followed by such a sentence also stays text, because
+// only its meaning differs; upgrade if models start to answer such requests that way.
+func explainsPair(after string) bool {
+	return (proseContinuation.MatchString(after) || unspacedLetter.MatchString(after)) &&
+		proseSentence.MatchString(strings.TrimSpace(after)) && !invokeLine.MatchString(after)
+}
+
+// explainsEnvelope reports whether rest, the text after an envelope's opening tag, is
+// a sentence about that tag rather than a turn.
+// shortcut: an unclosed request written as a full sentence also stays text, because
+// only its meaning differs; upgrade if models start to cut requests off that way.
+func explainsEnvelope(rest, closeTag string) bool {
+	rest, ok := textAfterTag(rest, closeTag)
+	rest = bracketLabel.ReplaceAllString(rest, "$1")
+	return ok && (proseContinuation.MatchString(rest) ||
+		proseSentence.MatchString(strings.TrimSpace(rest)) && !invokeLine.MatchString(rest))
+}
+
+// opensCall reports whether rest, the text after a call tag, shows a call. A sentence
+// that goes on from the tag may quote an invoke on a later line.
+func opensCall(rest, closeTag string) bool {
+	rest, ok := textAfterTag(rest, closeTag)
+	return !ok || callContent.MatchString(strings.TrimSpace(rest)) ||
+		!proseContinuation.MatchString(rest) && invokeLine.MatchString(rest)
+}
+
+func isInvokeTagStart(s string) bool {
+	rest, ok := strings.CutPrefix(s, "<invoke")
+	if !ok {
+		return false
+	}
+	return rest == "" || strings.HasPrefix(rest, ">") || strings.HasPrefix(rest, "_") || strings.TrimLeftFunc(rest, unicode.IsSpace) != rest
+}
+
+func trailingToolMarkup(suffix string) bool {
+	s := strings.TrimSpace(suffix)
+	if rest, ok := strings.CutPrefix(s, "<function_calls>"); ok {
+		return opensCall(rest, "</function_calls>")
+	}
+	if !isInvokeTagStart(s) {
+		return false
+	}
+	_, rest, closed := strings.Cut(s, ">")
+	return !closed || opensCall(rest, "</invoke>")
 }
 
 // decodeToolReply separates rejected tool attempts from ordinary text without
@@ -914,15 +1113,19 @@ func decodeToolReplyReason(response string, tools []json.RawMessage, rejection *
 			// A closed example followed by prose still belongs in the text channel.
 			if end := strings.LastIndex(body, wrapper.close); end >= 0 && end+len(wrapper.close) < len(body) {
 				if _, example := parseToolCalls(text[:len(wrapper.open)+end+len(wrapper.close)], tools); example {
-					if !simulatedToolTurn(body[end+len(wrapper.close):]) {
+					suffix := body[end+len(wrapper.close):]
+					switch {
+					case simulatedToolTurn(suffix):
+						reason = "simulated_tool_turn"
+					case trailingToolMarkup(suffix):
+						reason = "invalid_invoke"
+					default:
 						return nil, false, nil
 					}
-					reason = "simulated_tool_turn"
 				}
 			}
 			body = strings.TrimSpace(body)
-			if rest, invoke := strings.CutPrefix(body, "<invoke"); invoke &&
-				(rest == "" || strings.HasPrefix(rest, ">") || strings.TrimLeftFunc(rest, unicode.IsSpace) != rest) {
+			if isInvokeTagStart(body) {
 				if rejection != nil {
 					*rejection = reason
 				}
@@ -968,21 +1171,29 @@ func parseInvokes(body string, tools []json.RawMessage, names []string, fixes *[
 	var calls []openAIToolCall
 	for ; body != ""; body = strings.TrimLeftFunc(body, unicode.IsSpace) {
 		m := invokePattern.FindStringSubmatch(body)
-		if m == nil {
+		if m == nil || (m[1] != "" && m[4] != "") { // id may come before or after name, not both
 			return nil, "invalid_invoke"
 		}
+		selfClosing := m[5] == "/"
 		body = strings.TrimLeftFunc(body[len(m[0]):], unicode.IsSpace)
-		name := resolveToolName(m[1], names)
+		rawName := m[2]
+		if rawName == "" {
+			rawName = m[3]
+		}
+		name := resolveToolName(rawName, names)
 		if !slices.Contains(names, name) {
 			return nil, "unknown_tool"
 		}
 		args := map[string]any{}
-		for !strings.HasPrefix(body, "</invoke>") {
+		for !selfClosing && !strings.HasPrefix(body, "</invoke>") {
 			param := parameterPattern.FindStringSubmatch(body)
 			if param == nil {
 				return nil, "invalid_parameter_tag"
 			}
 			key := param[1]
+			if key == "" {
+				key = param[2]
+			}
 			schema, declared := propertiesByTool[name][key]
 			if !declared {
 				return nil, "undeclared_parameter"
@@ -1039,7 +1250,9 @@ func parseInvokes(body string, tools []json.RawMessage, names []string, fixes *[
 				args[key] = json.RawMessage(value)
 			}
 		}
-		body = body[len("</invoke>"):]
+		if !selfClosing {
+			body = body[len("</invoke>"):]
+		}
 		raw, _ := json.Marshal(args)
 		i := len(calls)
 		calls = append(calls, openAIToolCall{Index: i, ID: fmt.Sprintf("call_%s_%d", newCallID(), i), Type: "function", Function: openAIFunctionCallDesc{Name: name, Arguments: string(raw)}})
@@ -1354,8 +1567,15 @@ func openAIUsage(usage agyUsage) map[string]any {
 	if usage.ThinkingTokens > 0 {
 		out["completion_tokens_details"] = map[string]any{"reasoning_tokens": usage.ThinkingTokens}
 	}
-	if usage.CacheReadTokens > 0 {
-		out["prompt_tokens_details"] = map[string]any{"cached_tokens": usage.CacheReadTokens}
+	if usage.CacheReadTokens > 0 || usage.CacheWriteTokens > 0 {
+		details := map[string]any{}
+		if usage.CacheReadTokens > 0 {
+			details["cached_tokens"] = usage.CacheReadTokens
+		}
+		if usage.CacheWriteTokens > 0 {
+			details["cache_write_tokens"] = usage.CacheWriteTokens
+		}
+		out["prompt_tokens_details"] = details
 	}
 	return out
 }

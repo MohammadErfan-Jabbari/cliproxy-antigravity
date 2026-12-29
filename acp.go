@@ -1146,21 +1146,37 @@ type acpPromptBlock = map[string]any
 
 func acpUsageToAgy(raw json.RawMessage) agyUsage {
 	var u struct {
-		InputTokens      int `json:"inputTokens"`
-		OutputTokens     int `json:"outputTokens"`
-		CachedReadTokens int `json:"cachedReadTokens"`
-		ThoughtTokens    int `json:"thoughtTokens"`
-		TotalTokens      int `json:"totalTokens"`
+		InputTokens       int `json:"inputTokens"`
+		OutputTokens      int `json:"outputTokens"`
+		CachedReadTokens  int `json:"cachedReadTokens"`
+		CachedWriteTokens int `json:"cachedWriteTokens"`
+		ThoughtTokens     int `json:"thoughtTokens"`
+		TotalTokens       int `json:"totalTokens"`
 	}
 	_ = json.Unmarshal(raw, &u)
 	// ACP inputTokens excludes cache reads; OpenAI prompt_tokens counts them (cached_tokens is a subset).
 	input := u.InputTokens + u.CachedReadTokens
+	withWrites := input + u.CachedWriteTokens
+	// agy ACP outputTokens normally includes thoughtTokens (like OpenAI completion_tokens), so a total
+	// that reconciles that way wins ties. Treat output as exclusive only when thoughts exceed it or
+	// when the total reconciles in no other way.
+	output := u.OutputTokens
+	inclusive := u.TotalTokens == input+output || u.TotalTokens == withWrites+output
+	exclusive := u.TotalTokens == input+output+u.ThoughtTokens || u.TotalTokens == withWrites+output+u.ThoughtTokens
+	if output < u.ThoughtTokens || (u.TotalTokens > 0 && !inclusive && exclusive) {
+		output += u.ThoughtTokens
+	}
+	// Count cache writes as prompt tokens unless the total shows that inputTokens already has them.
+	if u.TotalTokens == 0 || (u.TotalTokens != input+output && u.TotalTokens != input+u.OutputTokens) {
+		input = withWrites
+	}
 	return agyUsage{
-		InputTokens:     input,
-		OutputTokens:    u.OutputTokens,
-		ThinkingTokens:  u.ThoughtTokens,
-		CacheReadTokens: u.CachedReadTokens,
-		TotalTokens:     input + u.OutputTokens,
+		InputTokens:      input,
+		OutputTokens:     output,
+		ThinkingTokens:   u.ThoughtTokens,
+		CacheReadTokens:  u.CachedReadTokens,
+		CacheWriteTokens: u.CachedWriteTokens,
+		TotalTokens:      input + output,
 	}
 }
 

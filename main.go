@@ -94,7 +94,9 @@ func cliproxyPluginCall(method *C.char, request *C.uint8_t, requestLen C.size_t,
 		requestBytes = C.GoBytes(unsafe.Pointer(request), C.int(requestLen))
 	}
 
-	raw, err := handleMethod(C.GoString(method), requestBytes)
+	raw, err := recoverPanic(C.GoString(method), func() ([]byte, error) {
+		return handleMethod(C.GoString(method), requestBytes)
+	})
 	if err != nil {
 		writeResponse(response, mustErrorEnvelope(asPluginError(err)))
 		return 1

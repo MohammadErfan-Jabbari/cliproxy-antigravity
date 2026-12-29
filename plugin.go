@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
+	"runtime/debug"
 	"strings"
 	"time"
 )
@@ -289,6 +291,18 @@ type streamCloseRequest struct {
 	// ErrorDetail keeps the HTTP status, code and retry-after that Error alone cannot carry.
 	// Hosts that predate it fall back to Error.
 	ErrorDetail *envelopeError `json:"error_detail,omitempty"`
+}
+
+// recoverPanic turns a panic into an error, because a panic that crosses the C ABI
+// ends the host process.
+func recoverPanic(method string, fn func() ([]byte, error)) (raw []byte, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("cliproxy-antigravity: %s panic: %v\n%s", method, r, debug.Stack())
+			raw, err = nil, pError("plugin_panic", "The plugin hit an internal error. See the host log.", http.StatusInternalServerError)
+		}
+	}()
+	return fn()
 }
 
 func handleMethod(method string, request []byte) ([]byte, error) {

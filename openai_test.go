@@ -1833,3 +1833,244 @@ func TestDecodeToolReplyRejectsUnsafeParameterRecovery(t *testing.T) {
 		})
 	}
 }
+
+func TestDecodeToolReplyXMLVariantsAndTrailingMetadata(t *testing.T) {
+	tools := declaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"bash","parameters":{"properties":{"command":{"type":"string"},"timeout":{"type":"number"}}}}},{"type":"function","function":{"name":"get_time","parameters":{"properties":{}}}}]}`))
+	const metaTail = "\n" + "<user_request>\n</user_request>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-01-01T12:00:00Z.\n</ADDITIONAL_METADATA>"
+	const settingsTail = "\n<USER_SETTINGS_CHANGE>\nModel changed.\n</USER_SETTINGS_CHANGE>"
+	const bashCall = "<function_calls>\n<invoke name=\"bash\">\n<parameter name=\"command\">ls -la</parameter>\n</invoke>\n</function_calls>"
+
+	tests := []struct {
+		name     string
+		response string
+		wantName string
+		wantArgs string
+	}{
+		{
+			name:     "valid xml invoke",
+			response: bashCall,
+			wantName: "bash",
+			wantArgs: `{"command":"ls -la"}`,
+		},
+		{
+			name:     "valid xml invoke with trailing empty user_request and metadata",
+			response: bashCall + metaTail,
+			wantName: "bash",
+			wantArgs: `{"command":"ls -la"}`,
+		},
+		{
+			name:     "valid xml invoke with trailing metadata and settings change",
+			response: bashCall + metaTail + settingsTail,
+			wantName: "bash",
+			wantArgs: `{"command":"ls -la"}`,
+		},
+		{
+			name:     "multi-parameter call with reversed attributes and single quotes",
+			response: "<function_calls>\n<invoke id=\"call_1\" name='bash'>\n<parameter name='command' >ls -la</parameter>\n<parameter name=\"timeout\">30</parameter>\n</invoke>\n</function_calls>",
+			wantName: "bash",
+			wantArgs: `{"command":"ls -la","timeout":30}`,
+		},
+		{
+			name:     "self-closing zero-arg invoke",
+			response: "<function_calls>\n<invoke name=\"get_time\" />\n</function_calls>",
+			wantName: "get_time",
+			wantArgs: `{}`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			calls, ok, err := decodeToolReply(tc.response, tools)
+			if err != nil || !ok || len(calls) != 1 {
+				t.Fatalf("decodeToolReply failed: ok=%v len=%d err=%v", ok, len(calls), err)
+			}
+			if calls[0].Function.Name != tc.wantName || calls[0].Function.Arguments != tc.wantArgs {
+				t.Fatalf("got %s %s, want %s %s", calls[0].Function.Name, calls[0].Function.Arguments, tc.wantName, tc.wantArgs)
+			}
+		})
+	}
+}
+
+func TestDecodeToolReplyPreservesMarkdownFencedXMLAndProse(t *testing.T) {
+	tools := declaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"bash","parameters":{"properties":{"command":{"type":"string"}}}}}]}`))
+	const rawBlock = "<function_calls>\n<invoke name=\"bash\">\n<parameter name=\"command\">ls -la</parameter>\n</invoke>\n</function_calls>"
+	cases := []struct {
+		name string
+		text string
+	}{
+		{"prose with xml fence", "Use this XML format when demonstrating calls:\n```xml\n" + rawBlock + "\n```\n"},
+		{"standalone xml fence", "```xml\n" + rawBlock + "\n```"},
+		{"plain fence", "```\n" + rawBlock + "\n```"},
+		{"prose mentioning tags", "Never emit `<function_calls>` directly when explaining XML."},
+		{"example followed by prose", rawBlock + "\nThat is how the wrapper looks."},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			calls, ok, err := decodeToolReply(tc.text, tools)
+			if err != nil || ok || len(calls) != 0 {
+				t.Fatalf("prose/code-block XML misclassified as tool call: ok=%v calls=%v err=%v", ok, calls, err)
+			}
+			raw, err := makeGeminiResponse("agy/gemini-helium", tools, agyResult{Response: tc.text}, nil)
+			if err != nil || strings.Contains(string(raw), `"functionCall"`) {
+				t.Fatalf("Gemini response misclassified fenced XML as functionCall: err=%v raw=%s", err, raw)
+			}
+		})
+	}
+}
+
+func TestDecodeToolReplyRejectsLowercaseSimulatedTurnAndMalformedXML(t *testing.T) {
+	tools := declaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"bash","parameters":{"properties":{"command":{"type":"string"}}}}}]}`))
+	const validBlock = "<function_calls><invoke name=\"bash\"><parameter name=\"command\">ls -la</parameter></invoke></function_calls>"
+	rejects := []struct {
+		name       string
+		response   string
+		wantReason string
+	}{
+		{"lowercase simulated tool result", validBlock + "\n<user_request>\n--- message role=tool tool_call_id=call_1 ---\nOK\n</user_request>", "simulated_tool_turn"},
+		{"lowercase non-empty user_request", validBlock + "\n<user_request>\nNow explain the output.\n</user_request>", "simulated_tool_turn"},
+		{"unclosed user_request", validBlock + "\n<user_request>\n", "simulated_tool_turn"},
+		{"metadata followed by simulated tool turn", validBlock + "\n<ADDITIONAL_METADATA>\ntime\n</ADDITIONAL_METADATA>\n--- message role=tool ---\nOK", "simulated_tool_turn"},
+		{"malformed invoke_name tag", "<function_calls>\n<invoke_name=\"bash\"><parameter name=\"command\">ls</parameter></invoke></function_calls>", "invalid_invoke"},
+		{"stray invoke after closed wrapper", validBlock + "\n<invoke name=\"bash\"><parameter name=\"command\">pwd</parameter></invoke>", "invalid_invoke"},
+	}
+	for _, tc := range rejects {
+		t.Run(tc.name, func(t *testing.T) {
+			var reason string
+			calls, ok, err := decodeToolReplyReason(tc.response, tools, &reason)
+			if ok || len(calls) != 0 || err == nil || reason != tc.wantReason {
+				t.Fatalf("got ok=%v len=%d reason=%q err=%v; want rejection %q", ok, len(calls), reason, err, tc.wantReason)
+			}
+		})
+	}
+}
+
+func TestACPStreamMidTagSplitXMLToolCallAndFencedXML(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub agy acp is a shell script")
+	}
+	const bashTool = `{"type":"function","function":{"name":"bash","parameters":{"properties":{"command":{"type":"string"}}}}}`
+	script := `#!/bin/sh
+if [ "$1" != "acp" ]; then exit 1; fi
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  method=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  case "$method" in
+    initialize) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id" ;;
+    session/new) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-split","models":{"availableModels":[{"modelId":"gemini-helium","name":"Gemini Helium"}]}}}\n' "$id" ;;
+    session/set_model) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+    session/close) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+    session/prompt)
+      while IFS= read -r chunk; do
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-split","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":%s}}}}\n' "$chunk"
+      done < "$ACP_CHUNKS_FILE"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":20,"cachedReadTokens":80,"outputTokens":30,"thoughtTokens":12,"totalTokens":130}}}\n' "$id"
+      ;;
+  esac
+done
+`
+	binDir := t.TempDir()
+	binPath := filepath.Join(binDir, "agy")
+	if err := os.WriteFile(binPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeAllACP)
+
+	runStream := func(t *testing.T, format string, chunks []string) ([]string, error) {
+		t.Helper()
+		useTempModelCache(t)
+		closeAllACP()
+		var lines []string
+		for _, c := range chunks {
+			b, _ := json.Marshal(c)
+			lines = append(lines, string(b))
+		}
+		chunksFile := filepath.Join(t.TempDir(), "chunks.jsonl")
+		if err := os.WriteFile(chunksFile, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("ACP_CHUNKS_FILE", chunksFile)
+		cfg := defaultConfig()
+		cfg.BinaryPath = binPath
+		cfg.Mode = "acp"
+		cfg.Workdir = t.TempDir()
+		cfg.AccountHome = t.TempDir()
+		signInAccount(t, cfg.AccountHome, "test@example.com")
+		prevEmit, prevClose := chatStreamEmitChunk, chatStreamClose
+		t.Cleanup(func() { chatStreamEmitChunk, chatStreamClose = prevEmit, prevClose })
+		var events []string
+		var closeErr error
+		chatStreamEmitChunk = func(_ string, b []byte) error {
+			events = append(events, string(b))
+			return nil
+		}
+		chatStreamClose = func(_ string, e error) { closeErr = e }
+		req := rpcExecutorRequest{
+			Format:   format,
+			Model:    "agy/gemini-helium",
+			StreamID: "split-stream",
+			Metadata: map[string]any{"request_path": "/v1beta/models/agy/gemini-helium:streamGenerateContent"},
+			Payload:  []byte(`{"messages":[{"role":"user","content":"list files"}],"tools":[` + bashTool + `],"stream_options":{"include_usage":true}}`),
+		}
+		executeStreamACP(req, cfg, agyOptions{HasTools: true, NativeModel: "gemini-helium"})
+		return events, closeErr
+	}
+
+	splitToolChunks := []string{
+		"<func",
+		"tion_calls>\n<inv",
+		"oke name=\"bash\">\n<parameter name=\"command\">ls -la</parameter>\n</invoke>\n</function_calls>",
+		"\n<user_request>\n</user_request>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-01-01T12:00:00Z.\n</ADDITIONAL_METADATA>",
+	}
+
+	t.Run("gemini stream mid-tag split emits functionCall and balanced usage", func(t *testing.T) {
+		events, err := runStream(t, "gemini", splitToolChunks)
+		if err != nil {
+			t.Fatalf("stream failed: %v", err)
+		}
+		joined := strings.Join(events, "\n")
+		if !strings.Contains(joined, `"functionCall":{"args":{"command":"ls -la"}`) {
+			t.Fatalf("expected structured functionCall, got:\n%s", joined)
+		}
+		for _, leaked := range []string{"<func", "<invoke", "<user_request", "ADDITIONAL_METADATA"} {
+			if strings.Contains(joined, leaked) {
+				t.Fatalf("leaked raw tag %q into stream:\n%s", leaked, joined)
+			}
+		}
+		if !strings.Contains(joined, `"candidatesTokenCount":18`) || !strings.Contains(joined, `"thoughtsTokenCount":12`) || !strings.Contains(joined, `"totalTokenCount":130`) {
+			t.Fatalf("unexpected usageMetadata in Gemini stream:\n%s", joined)
+		}
+	})
+
+	t.Run("openai stream mid-tag split emits tool_calls without tag leak", func(t *testing.T) {
+		events, err := runStream(t, "openai", splitToolChunks)
+		if err != nil {
+			t.Fatalf("stream failed: %v", err)
+		}
+		joined := strings.Join(events, "\n")
+		if !strings.Contains(joined, `"tool_calls"`) || !strings.Contains(joined, `ls -la`) {
+			t.Fatalf("expected structured tool_calls, got:\n%s", joined)
+		}
+		for _, leaked := range []string{"<func", "<invoke", "<user_request"} {
+			if strings.Contains(joined, leaked) {
+				t.Fatalf("leaked raw tag %q into OpenAI stream:\n%s", leaked, joined)
+			}
+		}
+	})
+
+	t.Run("streamed markdown xml code block stays plain text", func(t *testing.T) {
+		events, err := runStream(t, "gemini", []string{
+			"```",
+			"xml\n<func",
+			"tion_calls>\n<invoke name=\"bash\"><parameter name=\"command\">ls -la</parameter></invoke>\n</function_calls>\n```",
+		})
+		if err != nil {
+			t.Fatalf("stream failed: %v", err)
+		}
+		joined := strings.Join(events, "\n")
+		if strings.Contains(joined, `"functionCall"`) {
+			t.Fatalf("fenced xml code block was mis-parsed as functionCall:\n%s", joined)
+		}
+		if !strings.Contains(joined, "ls -la") {
+			t.Fatalf("expected fenced xml text to stream intact:\n%s", joined)
+		}
+	})
+}

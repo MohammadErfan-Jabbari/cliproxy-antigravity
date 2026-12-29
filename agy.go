@@ -22,23 +22,25 @@ import (
 )
 
 type agyUsage struct {
-	InputTokens     int `json:"input_tokens"`
-	OutputTokens    int `json:"output_tokens"`
-	ThinkingTokens  int `json:"thinking_tokens"`
-	CacheReadTokens int `json:"cache_read_tokens"`
-	TotalTokens     int `json:"total_tokens"`
+	InputTokens      int `json:"input_tokens"`
+	OutputTokens     int `json:"output_tokens"`
+	ThinkingTokens   int `json:"thinking_tokens"`
+	CacheReadTokens  int `json:"cache_read_tokens"`
+	CacheWriteTokens int `json:"cache_write_tokens,omitempty"`
+	TotalTokens      int `json:"total_tokens"`
 }
 
-// AGY print reports cache reads separately from input, unlike our normalized
+// AGY print reports cache tokens separately from input, unlike our normalized
 // ACP results. Only convert native print responses, never internal round trips.
 func (u *agyUsage) includePrintCache() {
-	if u.CacheReadTokens <= 0 {
+	cached := u.CacheReadTokens + u.CacheWriteTokens
+	if cached <= 0 {
 		return
 	}
 	if u.TotalTokens == 0 || u.TotalTokens == u.InputTokens+u.OutputTokens {
-		u.TotalTokens = u.InputTokens + u.OutputTokens + u.CacheReadTokens
+		u.TotalTokens = u.InputTokens + u.OutputTokens + cached
 	}
-	u.InputTokens += u.CacheReadTokens
+	u.InputTokens += cached
 }
 
 type agyResult struct {
