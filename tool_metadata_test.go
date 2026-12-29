@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"os"
 	"runtime"
 	"strings"
 	"testing"
@@ -140,6 +141,24 @@ func TestToolReplyTagProseAfterExample(t *testing.T) {
 		"<invoke> is the inner tag.",
 		`<invoke name="edit"> is the inner tag.`,
 		`<invoke name="edit"/> is the short form.`,
+		"<function_calls>, as shown.",
+		"<function_calls> (the wrapper) is optional.",
+		"<function_calls> XML wrapper for tool calls.",
+		"<function_calls> 是外层标签。",
+		"<function_calls>是外层标签。",
+		"<function_calls> contains <invoke> tags.",
+		"<function_calls> Is the outer tag.\n<invoke name=\"edit\"> is the inner tag.",
+		"<function_calls> is the outer tag, for example:\n<invoke name=\"edit\"><parameter name=\"change\">{}</parameter></invoke>",
+		"<USER_REQUEST> は次のタグです。",
+		"<USER_REQUEST>は次のタグです。",
+		"<USER_REQUEST>هو وسم طلب المستخدم.",
+		"<USER_REQUEST>'s content is the request.",
+		"<USER_REQUEST>? It holds the request.",
+		"<USER_REQUEST> Always holds the request.",
+		"<USER_REQUEST> Is this tag required?",
+		"<USER_REQUEST>\nIs this tag required?",
+		"<USER_REQUEST></USER_REQUEST> Is this pair required?",
+		"<ADDITIONAL_METADATA>\nmeans the metadata tag.",
 	} {
 		if calls, ok, err := decodeToolReply(echoCall+"\n"+suffix, tools); ok || err != nil || len(calls) != 0 {
 			t.Errorf("prose %q: ok=%v err=%v", suffix, ok, err)
@@ -165,12 +184,87 @@ func TestToolReplyTagProseAfterExample(t *testing.T) {
 		`<invoke name="edit"> {"change":{}}`:                                     "invalid_invoke",
 		`<invoke name="edit"> text </invoke>`:                                    "invalid_invoke",
 		`<invoke id="1" name="edit" id="2"><parameter name="change">{}</invoke>`: "invalid_invoke",
+
+		"<USER_REQUEST>\nRun it.\n<invoke name=\"edit\"><parameter name=\"change\">": "simulated_tool_turn",
+		"<USER_REQUEST>\u3000--- message role=tool ---\nIt is done.":                 "simulated_tool_turn",
+		"<USER_REQUEST>\nRun it.\n</USER_REQUEST> Done.":                             "simulated_tool_turn",
+		"<USER_REQUEST>\n{\"text\": \"Run it. Now.\"}":                               "simulated_tool_turn",
+		"<function_calls>\n":                   "invalid_invoke",
+		"<function_calls>\n<function_calls>":   "invalid_invoke",
+		"<function_calls>\n```tool_calls\n":    "invalid_invoke",
+		"<function_calls> {\"name\":\"edit\"}": "invalid_invoke",
+		"<function_calls> Calling it now.\n<invoke name=\"edit\"><parameter name=\"change\">{}": "invalid_invoke",
+		"<function_calls> Calling it now.\n<invoke name=\"edit":                                 "invalid_invoke",
 	} {
 		var reason string
 		calls, ok, err := decodeToolReplyReason(echoCall+"\n"+suffix, tools, &reason)
 		if ok || len(calls) != 0 || err == nil || reason != wantReason {
 			t.Errorf("suffix %q: ok=%v reason=%q err=%v, want %q", suffix, ok, reason, err, wantReason)
 		}
+	}
+}
+
+// These sentences start with a capital, a line break or a non-ASCII letter after the tag.
+var tagExplanations = []string{
+	"<function_calls> Is this tag required?",
+	"<function_calls>は外側のタグです。",
+	"<function_calls>\nmeans the outer tag.",
+	"<function_calls> Étiquette externe.",
+	"<USER_REQUEST>\nmeans the next tag.",
+	"<invoke name=\"edit\">\nstarts the invocation.",
+}
+
+func TestTagExplanationsStayText(t *testing.T) {
+	tools := []json.RawMessage{json.RawMessage(typedEditTool)}
+	for _, suffix := range tagExplanations {
+		reply := echoCall + "\n" + suffix
+		want, _ := json.Marshal(suffix)
+		wantText := strings.Trim(string(want), `"`)
+		if calls, ok, err := decodeToolReply(reply, tools); ok || err != nil || len(calls) != 0 {
+			t.Errorf("%q: ok=%v err=%v", suffix, ok, err)
+		}
+		if raw, err := makeChatCompletion("m", tools, agyResult{Response: reply}); err != nil || !strings.Contains(string(raw), wantText) || strings.Contains(string(raw), `"tool_calls"`) {
+			t.Errorf("OpenAI %q: err=%v raw=%s", suffix, err, raw)
+		}
+		if raw, err := makeGeminiResponse("m", tools, agyResult{Response: reply}, nil); err != nil || !strings.Contains(string(raw), wantText) || strings.Contains(string(raw), `"functionCall"`) {
+			t.Errorf("Gemini %q: err=%v raw=%s", suffix, err, raw)
+		}
+	}
+}
+
+func TestACPStreamTagExplanationsSkipRepair(t *testing.T) {
+	for _, suffix := range tagExplanations {
+		t.Run(suffix, func(t *testing.T) {
+			useTempModelCache(t)
+			reply, _ := json.Marshal(echoCall + "\n" + suffix)
+			repair, _ := json.Marshal(echoCall)
+			t.Setenv("ACP_TEST_REPLY_JSON", string(reply))
+			t.Setenv("ACP_REPAIR_JSON", string(repair))
+			cfg, _, _, promptLog := setupFakeACP(t)
+			cfg.AccountHome = t.TempDir()
+			signInAccount(t, cfg.AccountHome, "test@example.com")
+			cfg.ToolCallRepairAttempts = 1
+			prevEmit, prevClose := chatStreamEmitChunk, chatStreamClose
+			t.Cleanup(func() { chatStreamEmitChunk, chatStreamClose = prevEmit, prevClose })
+			var out strings.Builder
+			closes := 0
+			chatStreamEmitChunk = func(_ string, raw []byte) error { out.Write(raw); return nil }
+			chatStreamClose = func(_ string, err error) {
+				closes++
+				if err != nil {
+					t.Error(err)
+				}
+			}
+			req := rpcExecutorRequest{StreamID: "prose", Payload: []byte(`{"messages":[{"role":"user","content":"Explain the syntax"}],"tools":[` + typedEditTool + `]}`)}
+			executeStreamACP(req, cfg, agyOptions{HasTools: true})
+			want, _ := json.Marshal(suffix)
+			if closes != 1 || !strings.Contains(out.String(), strings.Trim(string(want), `"`)) || strings.Contains(out.String(), `"arguments"`) {
+				t.Errorf("closes=%d stream=%s", closes, out.String())
+			}
+			if raw, err := os.ReadFile(promptLog); err != nil || strings.Count(string(raw), "\n") != 1 {
+				t.Errorf("want one prompt, got %q err=%v", raw, err)
+			}
+		})
 	}
 }
 

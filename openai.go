@@ -992,35 +992,62 @@ func simulatedToolTurn(suffix string) bool {
 	// Some models emit a localized speaker label before the request envelope.
 	suffix = trimSpeakerLabelBeforeRequest(strings.TrimSpace(suffix))
 	if rest, ok := cutFoldPrefix(suffix, "<user_request>"); ok {
-		return !explainsTag(rest, "</user_request>")
+		return !explainsEnvelope(rest, "</user_request>")
 	}
 	for _, tag := range harnessEnvelopes {
 		if rest, ok := cutFoldPrefix(suffix, tag.open); ok {
-			return !explainsTag(rest, tag.close)
+			return !explainsEnvelope(rest, tag.close)
 		}
 	}
 	return simulatedTurnHeader.MatchString(suffix) || strings.HasPrefix(suffix, "[The client-side tools listed earlier in this conversation are still available.")
 }
 
 // proseContinuation matches a sentence that goes on after a tag it names: "<tag> is
-// the next tag", "<tag>, then". A capital, a line break, markup or JSON is content.
+// the next tag", "<tag>, then".
 var proseContinuation = regexp.MustCompile(`^(?:[,;:.)]|[ \t]+[^\s\p{Lu}<{\[])`)
 
-// explainsTag reports whether rest, the text after an opening tag, is a sentence
-// about that tag rather than the tag's content. A closed tag must be followed by
-// more of the sentence, and a transcript in the text always makes it a turn.
-func explainsTag(rest, closeTag string) bool {
-	if transcriptLine.MatchString(rest) {
-		return false
+// proseSentence matches text with sentence punctuation that does not open with markup or JSON.
+var proseSentence = regexp.MustCompile(`^[^<{\[](?s:.*?)(?:[.?!…](?:["')\]]*)(?:\s|\z)|[。？！؟])`)
+
+// callContent matches what a call tag holds when it opens a call: markup, JSON or
+// nothing before the reply ends.
+var callContent = regexp.MustCompile(`^(?:\z|<|` + "```tool_calls" + `|\{\s*(?:["}]|\z)|\[\s*(?:[\[{"\]]|\z))`)
+
+// invokeLine matches a line that opens an invoke with content, or that is cut off inside its tag.
+var invokeLine = regexp.MustCompile(`(?m)^[ \t]*<invoke[\s_][^>]*(?:\z|>\s*(?:\z|[<{]))`)
+
+// textAfterTag returns the text that follows an opening tag, or its closing tag when
+// there is one. ok is false when the text holds a transcript or the tags enclose content.
+func textAfterTag(rest, closeTag string) (string, bool) {
+	if transcriptLine.MatchString(strings.TrimSpace(rest)) {
+		return "", false
 	}
 	if end := indexFold(rest, closeTag); end >= 0 {
 		inner := rest[:end]
 		if strings.TrimSpace(inner) != "" && !proseContinuation.MatchString(inner) {
-			return false
+			return "", false
 		}
 		rest = rest[end+len(closeTag):]
 	}
-	return proseContinuation.MatchString(rest)
+	return rest, true
+}
+
+// explainsEnvelope reports whether rest, the text after an envelope's opening tag, is
+// a sentence about that tag rather than a turn.
+// shortcut: an unclosed request written as a full sentence also stays text, because
+// only its meaning differs; upgrade if models start to cut requests off that way.
+func explainsEnvelope(rest, closeTag string) bool {
+	rest, ok := textAfterTag(rest, closeTag)
+	return ok && (proseContinuation.MatchString(rest) ||
+		proseSentence.MatchString(strings.TrimSpace(rest)) && !invokeLine.MatchString(rest))
+}
+
+// opensCall reports whether rest, the text after a call tag, shows a call. A sentence
+// that goes on from the tag may quote an invoke on a later line.
+func opensCall(rest, closeTag string) bool {
+	rest, ok := textAfterTag(rest, closeTag)
+	return !ok || callContent.MatchString(strings.TrimSpace(rest)) ||
+		!proseContinuation.MatchString(rest) && invokeLine.MatchString(rest)
 }
 
 func isInvokeTagStart(s string) bool {
@@ -1034,13 +1061,13 @@ func isInvokeTagStart(s string) bool {
 func trailingToolMarkup(suffix string) bool {
 	s := strings.TrimSpace(suffix)
 	if rest, ok := strings.CutPrefix(s, "<function_calls>"); ok {
-		return !explainsTag(rest, "</function_calls>")
+		return opensCall(rest, "</function_calls>")
 	}
 	if !isInvokeTagStart(s) {
 		return false
 	}
 	_, rest, closed := strings.Cut(s, ">")
-	return !closed || !explainsTag(rest, "</invoke>")
+	return !closed || opensCall(rest, "</invoke>")
 }
 
 // decodeToolReply separates rejected tool attempts from ordinary text without
