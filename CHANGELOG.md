@@ -4,6 +4,15 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+## [0.17.0-erfan.2] - 2026-12-30
+
+### Fixed
+
+- A quota error whose reset is more than 60 seconds away now starts with `quota exceeded. `, both for quota errors from `agy` and for `enforce_limits` rejections. Clients that retry every other 429 after a short backoff can stop at once, and the wording survives in the `last error` text CLIProxyAPI returns while all accounts are cooling down. In these errors, `: {` becomes `:{`, because CLIProxyAPI would otherwise drop the text before the JSON object. The rest of the message, the error code, HTTP 429, `retryable` flag and `retry_after_seconds` are unchanged, so the host still tries the other accounts first. Shorter or unknown resets keep their old message.
+- XML tool calls followed by an empty request envelope or a trailing metadata envelope are now accepted, with exact tag matching around non-ASCII text. Fake conversation turns and duplicate `invoke` ID attributes are rejected, and prose after a closed example is kept (#6).
+- A panic inside a plugin call now returns an HTTP 500 error envelope to the host instead of crashing it (#6).
+- ACP token totals now handle Gemini thought tokens whether or not `agy` already includes them in the total, and account for cache writes (#6).
+
 ## [0.17.0] - 2026-12-19
 
 ### Added

@@ -109,8 +109,29 @@ func TestCheckModelLimitsEnforcement(t *testing.T) {
 	if !strings.Contains(pe.Message, "Claude and GPT models") || !strings.Contains(pe.Message, "2099-11-19T02:31:24Z") || !strings.Contains(pe.Message, "weekly limit for") {
 		t.Fatalf("message should name the group and reset time: %q", pe.Message)
 	}
+	if !strings.HasPrefix(pe.Message, "quota exceeded. Antigravity ") {
+		t.Fatalf("a reset more than 60 s away should be marked as final: %q", pe.Message)
+	}
 	if err := checkModelLimits(cfg, "gemini-3.8-flash"); err != nil {
 		t.Fatalf("gemini group has quota left, got %v", err)
+	}
+}
+
+func TestCheckModelLimitsKeepsShortResetUnmarked(t *testing.T) {
+	limits := fixtureLimits(t)
+	limits.Groups[1].Buckets[0].ResetTime = time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano)
+	stubLimits(t, limits, nil)
+	cfg := defaultConfig()
+	cfg.EnforceLimits = true
+	if _, _, err := currentLimits(cfg); err != nil {
+		t.Fatalf("currentLimits: %v", err)
+	}
+	pe := asPluginError(checkModelLimits(cfg, "claude-sonnet-4-6"))
+	if pe == nil || pe.Code != "agy_quota_exhausted" || !strings.HasPrefix(pe.Message, "Antigravity ") {
+		t.Fatalf("a reset within 60 s should keep its message, got %#v", pe)
+	}
+	if pe.RetryAfterSeconds <= 0 || pe.RetryAfterSeconds > 60 {
+		t.Fatalf("retry after = %d, want 1 to 60", pe.RetryAfterSeconds)
 	}
 }
 

@@ -1485,6 +1485,30 @@ func agyQuotaReset(msg string) time.Duration {
 	return d
 }
 
+// agyQuotaResetError reports a quota failure with a known reset delay.
+func agyQuotaResetError(msg string, reset time.Duration) error {
+	msg = markLongQuotaReset(nonEmpty(msg, "Antigravity quota or rate limit reached"), reset)
+	return pRetryableErrorAfter("agy_rate_limit", msg, http.StatusTooManyRequests, int(reset.Seconds()))
+}
+
+// markLongQuotaReset starts msg with "quota exceeded" when the quota renews in
+// more than a minute. Clients that retry a 429 after a short backoff treat that
+// wording as final. While every account is cooling down, CLIProxyAPI repeats a
+// shortened, redacted copy of the message, where only wording at the start is
+// safe. It also drops everything before an early ": {" that opens a JSON
+// object, so that space is removed.
+func markLongQuotaReset(msg string, reset time.Duration) string {
+	if reset <= time.Minute {
+		return msg
+	}
+	const marker = "quota exceeded"
+	msg = strings.ReplaceAll(msg, ": {", ":{")
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(msg)), marker) {
+		return msg
+	}
+	return marker + ". " + msg
+}
+
 const tosViolationCode = "tos_violation"
 
 const (
@@ -1699,7 +1723,7 @@ func classifyAgyFailure(err error, structured agyStructuredError, hasStructured 
 			// instead of retrying a dead account on every request.
 			detail := strings.Join([]string{msg, structured.ShortError, structured.Reason}, "\n")
 			if reset := agyQuotaReset(detail); reset > 0 {
-				return pRetryableErrorAfter("agy_rate_limit", nonEmpty(msg, "Antigravity quota or rate limit reached"), http.StatusTooManyRequests, int(reset.Seconds()))
+				return agyQuotaResetError(msg, reset)
 			}
 			return &pluginError{Code: "agy_rate_limit", Message: nonEmpty(msg, "Antigravity quota or rate limit reached"), HTTPStatus: http.StatusTooManyRequests, Retryable: structured.Retryable}
 		case structured.Status == "UNAUTHENTICATED" || structured.ErrorCode == http.StatusUnauthorized:
@@ -1724,7 +1748,7 @@ func classifyAgyFailure(err error, structured agyStructuredError, hasStructured 
 		// An exhausted individual quota can report days until reset; cool the
 		// credential until then so every request does not retry a dead account.
 		if reset := agyQuotaReset(msg); reset > 0 {
-			return pRetryableErrorAfter("agy_rate_limit", nonEmpty(msg, "Antigravity quota or rate limit reached"), http.StatusTooManyRequests, int(reset.Seconds()))
+			return agyQuotaResetError(msg, reset)
 		}
 		return pRetryableError("agy_rate_limit", nonEmpty(msg, "Antigravity quota or rate limit reached"), http.StatusTooManyRequests)
 	case strings.Contains(lower, "invalid --effort"), (strings.Contains(lower, "has no ") && strings.Contains(lower, " effort")), strings.Contains(lower, "--effort is not supported"):
