@@ -1493,17 +1493,20 @@ func agyQuotaResetError(msg string, reset time.Duration) error {
 
 // markLongQuotaReset starts msg with "quota exceeded" when the quota renews in
 // more than a minute. Clients that retry a 429 after a short backoff treat that
-// wording as final. Once every account is cooling down, CLIProxyAPI cuts the
-// error code plus message to 253 characters, so wording past the first 180 may
-// be lost and does not count.
+// wording as final. While every account is cooling down, CLIProxyAPI repeats a
+// shortened, redacted copy of the message, where only wording at the start is
+// safe. It also drops everything before an early ": {" that opens a JSON
+// object, so that space is removed.
 func markLongQuotaReset(msg string, reset time.Duration) string {
-	const marker = "quota exceeded"
-	head := []rune(msg)
-	head = head[:min(len(head), 180)]
-	if reset <= time.Minute || strings.Contains(strings.ToLower(string(head)), marker) {
+	if reset <= time.Minute {
 		return msg
 	}
-	return marker + ": " + msg
+	const marker = "quota exceeded"
+	msg = strings.ReplaceAll(msg, ": {", ":{")
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(msg)), marker) {
+		return msg
+	}
+	return marker + ". " + msg
 }
 
 const tosViolationCode = "tos_violation"

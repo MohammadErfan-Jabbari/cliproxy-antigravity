@@ -1057,7 +1057,7 @@ func mustCachePath(t *testing.T) string {
 func TestClassifyAgyErrorMarksLongQuotaReset(t *testing.T) {
 	const structuredStderr = `AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429)","status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http","retryable":true}`
 	const quota = "Individual quota reached. "
-	const marker = "quota exceeded: "
+	const marker = "quota exceeded. "
 	resetAt := func(d time.Duration) string {
 		return "resets at " + time.Now().Add(d).UTC().Format(time.RFC3339Nano)
 	}
@@ -1081,8 +1081,11 @@ func TestClassifyAgyErrorMarksLongQuotaReset(t *testing.T) {
 		{"zero reset", quota + "Resets in 0s.", "", 0},
 		{"already marked", "Quota Exceeded for this model. Resets in 2h.", "", 7200},
 		{"marked too late to survive the cut", quota + strings.Repeat("x", 300) + " Quota Exceeded. Resets in 61s.", marker, 61},
-		{"marker ends at the search limit", strings.Repeat("é", 166) + "Quota Exceeded. Resets in 61s.", "", 61},
-		{"marker crosses the search limit", strings.Repeat("é", 167) + "Quota Exceeded. Resets in 61s.", marker, 61},
+		{"marker after a word the host redacts", "Token quota exceeded. Resets in 61s.", marker, 61},
+		{"JSON", `{"message":"Individual quota reached. Resets in 61s."}`, marker, 61},
+		{"JSON after a label", `Error: {"message":"Individual quota reached. Resets in 61s."}`, marker, 61},
+		{"JSON after the marker", `Quota exceeded: {"message":"Individual quota reached. Resets in 61s."}`, "", 61},
+		{"JSON with short reset", `Error: {"message":"Individual quota reached. Resets in 5s."}`, "", 5},
 		{"rate limit without reset", "429 too many requests", "", 0},
 		{"rate limit with short reset", "rate limit hit. Resets in 5s.", "", 5},
 	}
@@ -1094,7 +1097,11 @@ func TestClassifyAgyErrorMarksLongQuotaReset(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(branch+"/"+tc.name, func(t *testing.T) {
 				pe := asPluginError(classifyAgyError(errors.New(tc.msg), stderr))
-				if want := tc.wantPrefix + strings.TrimSpace(tc.msg); pe.Message != want {
+				want := tc.wantPrefix + strings.TrimSpace(tc.msg)
+				if tc.wantAfter > 60 {
+					want = strings.ReplaceAll(want, ": {", ":{")
+				}
+				if pe.Message != want {
 					t.Errorf("message = %q, want %q", pe.Message, want)
 				}
 				if pe.Code != "agy_rate_limit" || pe.HTTPStatus != http.StatusTooManyRequests || !pe.Retryable {
