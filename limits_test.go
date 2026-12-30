@@ -109,6 +109,9 @@ func TestCheckModelLimitsEnforcement(t *testing.T) {
 	if !strings.Contains(pe.Message, "Claude and GPT models") || !strings.Contains(pe.Message, "2099-11-19T02:31:24Z") || !strings.Contains(pe.Message, "weekly limit for") {
 		t.Fatalf("message should name the group and reset time: %q", pe.Message)
 	}
+	if !strings.HasPrefix(pe.Message, "quota exceeded: Antigravity ") {
+		t.Fatalf("a reset more than 60 s away should be marked as final: %q", pe.Message)
+	}
 	if err := checkModelLimits(cfg, "gemini-3.8-flash"); err != nil {
 		t.Fatalf("gemini group has quota left, got %v", err)
 	}

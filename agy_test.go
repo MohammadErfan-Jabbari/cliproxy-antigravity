@@ -1053,3 +1053,53 @@ func mustCachePath(t *testing.T) string {
 	}
 	return path
 }
+
+func TestClassifyAgyErrorMarksLongQuotaReset(t *testing.T) {
+	const structuredStderr = `AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429)","status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http","retryable":true}`
+	const quota = "Individual quota reached. "
+	const marker = "quota exceeded: "
+	resetAt := func(d time.Duration) string {
+		return "resets at " + time.Now().Add(d).UTC().Format(time.RFC3339Nano)
+	}
+	cases := []struct {
+		name       string
+		msg        string
+		wantPrefix string
+		wantAfter  int
+	}{
+		{"relative long", quota + "Resets in 52m47s.", marker, 3167},
+		{"relative 60s", quota + "Resets in 60s.", "", 60},
+		{"relative 61s", quota + "Resets in 61s.", marker, 61},
+		{"relative 1m1s", quota + "Resets in 1m1s.", marker, 61},
+		{"absolute long", quota + resetAt(52*time.Minute+47*time.Second), marker, 3167},
+		{"absolute short", quota + resetAt(45*time.Second), "", 45},
+		{"absolute duration fallback", quota + "resets at midnight (in 93h25m0s)", marker, 336300},
+		{"no reset", quota, "", 0},
+		{"unparsed reset", quota + "Resets soon.", "", 0},
+		{"zero reset", quota + "Resets in 0s.", "", 0},
+		{"already marked", "Quota Exceeded for this model. Resets in 2h.", "", 7200},
+		{"rate limit without reset", "429 too many requests", "", 0},
+		{"rate limit with short reset", "rate limit hit. Resets in 5s.", "", 5},
+	}
+	for _, stderr := range []string{"", structuredStderr} {
+		branch := "text"
+		if stderr != "" {
+			branch = "structured"
+		}
+		for _, tc := range cases {
+			t.Run(branch+"/"+tc.name, func(t *testing.T) {
+				pe := asPluginError(classifyAgyError(errors.New(tc.msg), stderr))
+				if want := tc.wantPrefix + strings.TrimSpace(tc.msg); pe.Message != want {
+					t.Errorf("message = %q, want %q", pe.Message, want)
+				}
+				if pe.Code != "agy_rate_limit" || pe.HTTPStatus != http.StatusTooManyRequests || !pe.Retryable {
+					t.Errorf("got %s/%d retryable=%v, want agy_rate_limit/429 retryable", pe.Code, pe.HTTPStatus, pe.Retryable)
+				}
+				// Absolute resets are measured against the clock.
+				if pe.RetryAfterSeconds > tc.wantAfter || pe.RetryAfterSeconds < tc.wantAfter-5 {
+					t.Errorf("retry after = %d, want about %d", pe.RetryAfterSeconds, tc.wantAfter)
+				}
+			})
+		}
+	}
+}
